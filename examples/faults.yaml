@@ -1,0 +1,18 @@
+# Fault injection for tests: edit and save while the proxy runs; rules reload
+# within seconds, no restart. Each target can use its own profile.
+targets:
+  - {name: healthy, listen: ":57701", upstream: "192.0.2.31:9339"}
+  - {name: broken,  listen: ":57702", upstream: "192.0.2.32:9339", profile: faults}
+
+profiles:
+  faults:
+    rules:
+      # every Set under the BGP config model fails
+      - name: bgp down
+        path: "Cisco-IOS-XR-ipv4-bgp-cfg:"
+        ops: [set]
+        error: {code: UNAVAILABLE, message: "injected by gnmi-proxy"}
+      # the management port disappears from interface config reads
+      - name: hide mgmt port
+        path: "Cisco-IOS-XR-ifmgr-cfg:interface-configurations"
+        filter: {list: interface-configuration, field: interface-name, drop: "^MgmtEth"}

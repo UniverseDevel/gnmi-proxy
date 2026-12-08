@@ -1,0 +1,4 @@
+# Plain passthrough: no profile, every RPC is forwarded unchanged (useful to
+# check a client against a device through the proxy, or as a starting point).
+targets:
+  - {name: router1, listen: ":57401", upstream: "192.0.2.11:9339"}

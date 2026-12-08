@@ -1,0 +1,18 @@
+# Cisco XRd (control-plane) in front of a client that expects real IOS-XR
+# routers, such as network-operator's IOS-XR provider:
+# - XRd has no hardware inventory model: the proxy answers that path itself
+# - XRd only has GigabitEthernet ports; the client only knows faster ones, so it
+#   sees HundredGigE0/0/0/N while the router keeps GigabitEthernet0/0/0/N
+targets:
+  - {name: xrd1, listen: ":57601", upstream: "192.0.2.21:9339", profile: xrd, vars: {serial: XRD-0001}}
+  - {name: xrd2, listen: ":57602", upstream: "192.0.2.22:9339", profile: xrd, vars: {serial: XRD-0002}}
+
+profiles:
+  xrd:
+    rewrites:
+      - {device: GigabitEthernet, client: HundredGigE}
+    rules:
+      - name: inventory
+        path: "Cisco-IOS-XR-platform-inventory-oper:platform-inventory/racks/rack[name=0]/attributes/basic-info"
+        match: exact
+        respond: '{"model-name": "XRD-CONTROL-PLANE", "serial-number": "{{.vars.serial}}", "firmware-version": "24.4.2"}'
