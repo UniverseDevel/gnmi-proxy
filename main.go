@@ -1,33 +1,25 @@
 // Command gnmi-proxy sits between a gNMI client and devices and adapts what
 // the client sees: it renames strings both ways, answers some Get paths itself,
-// filters replies and can inject errors, per device, from a YAML file that is
-// reloaded when it changes. See README.md.
+// filters replies, converts values and can inject errors, per device, from a
+// YAML file that is reloaded live when it changes. See README.md.
 package main
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"flag"
 	"fmt"
 	"log/slog"
-	"math/big"
-	"net"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
 	"time"
-
-	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
 )
 
 func main() {
 	cfgPath := flag.String("config", "gnmi-proxy.yaml", "config file")
-	verbose := flag.Bool("v", false, "log every rule hit and forwarded request")
+	verbose := flag.Bool("v", false, "log every rule hit, conversion and forwarded request")
 	check := flag.Bool("check", false, "load and validate the config, then exit")
+	against := flag.String("against", "", "with -check: also list what changes compared to this (running) config file")
 	flag.Parse()
 
 	level := slog.LevelInfo
@@ -36,70 +28,64 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 
+	if *check {
+		os.Exit(runCheck(*cfgPath, *against))
+	}
+
 	s, err := newStore(*cfgPath)
 	if err != nil {
 		slog.Error("Could not load config", "error", err)
 		os.Exit(1)
 	}
-	if *check {
-		fmt.Printf("%s: %d targets, %d profiles: ok\n", *cfgPath, len(s.cur.cfg.Targets), len(s.cur.cfg.Profiles))
-		return
-	}
-	cfg := s.cur.cfg // listeners are fixed at start
-	go s.watch(3 * time.Second)
-
-	cert, err := serverCert(cfg.TLS)
+	m, err := newManager(s)
 	if err != nil {
 		slog.Error("Could not set up TLS", "error", err)
 		os.Exit(1)
 	}
-	creds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
-
-	for _, t := range cfg.Targets {
-		p, err := newProxy(t.Name, s)
-		if err != nil {
-			slog.Error("Could not set up target", "target", t.Name, "error", err)
-			os.Exit(1)
-		}
-		lis, err := net.Listen("tcp", t.Listen)
-		if err != nil {
-			slog.Error("Could not listen", "target", t.Name, "listen", t.Listen, "error", err)
-			os.Exit(1)
-		}
-		srv := grpc.NewServer(grpc.Creds(creds))
-		gnmipb.RegisterGNMIServer(srv, p)
-		slog.Info("Proxying", "target", t.Name, "listen", t.Listen, "upstream", t.Upstream, "profile", t.Profile)
-		go func() {
-			if err := srv.Serve(lis); err != nil {
-				slog.Error("Listener stopped", "target", t.Name, "error", err)
-				os.Exit(1)
-			}
-		}()
+	if err := m.reconcile(s.current(), true); err != nil {
+		os.Exit(1)
 	}
-	select {}
+	s.apply = func(_, c *compiled) { _ = m.reconcile(c, false) }
+
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go s.watch(3*time.Second, hup)
+
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM, os.Interrupt)
+	sig := <-term
+	slog.Info("Shutting down", "signal", sig.String(), "drain", s.current().drain)
+	m.shutdown(s.current().drain)
 }
 
-// serverCert loads the configured certificate, or makes a self-signed one.
-func serverCert(c TLSConfig) (tls.Certificate, error) {
-	if c.Cert != "" || c.Key != "" {
-		return tls.LoadX509KeyPair(c.Cert, c.Key)
-	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+// runCheck validates a config file and prints a summary (and, with against,
+// the changes compared to that file). It returns the exit code.
+func runCheck(path, against string) int {
+	c, err := load(path, nil)
 	if err != nil {
-		return tls.Certificate{}, err
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
 	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: "gnmi-proxy"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().AddDate(10, 0, 0),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"gnmi-proxy", "localhost"},
+	convs := 0
+	for _, t := range c.targets {
+		convs += len(t.convs)
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	fmt.Printf("%s: %d targets, %d profiles, %d maps, %d conversions (all targets), schema: %s: ok\n",
+		path, len(c.targets), len(c.cfg.Profiles), len(c.maps), convs, c.schema.summary())
+	if against == "" {
+		return 0
+	}
+	old, err := parseConfig(against)
 	if err != nil {
-		return tls.Certificate{}, err
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
 	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
+	changes := diffConfigs(old, c.cfg)
+	if len(changes) == 0 {
+		fmt.Printf("no changes compared to %s\n", filepath.Base(against))
+	}
+	for _, ch := range changes {
+		fmt.Println("  " + ch)
+	}
+	return 0
 }

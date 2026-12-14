@@ -1,0 +1,48 @@
+# Value conversions for monitoring: states become numbers a time-series
+# database can store. Edit and save while the proxy runs; it reloads live.
+drainTimeout: 10s
+
+# List keys inside JSON replies. Normally from YANG models
+# (schema.dirs: [yang/]); listKeys sets or overrides single lists.
+schema:
+  listKeys:
+    "openconfig-interfaces:interfaces/interface": [name]
+    "openconfig-interfaces:interfaces/interface/subinterfaces/subinterface": [index]
+
+# Named maps, shared by conversions. Quote keys like "on", "off", "yes", "no",
+# "true" and "false": unquoted, YAML reads them as booleans.
+maps:
+  oper-status:
+    values: {UP: 1, DOWN: 0, LOWER_LAYER_DOWN: 0, TESTING: 2, DORMANT: 3}
+    default: -1
+    ignoreCase: true
+
+targets:
+  - {name: r1, listen: ":57801", upstream: "192.0.2.41:9339", profile: monitoring}
+
+profiles:
+  monitoring:
+    conversions:
+      # in place: oper-status becomes 1/0, except on management ports
+      - name: oper status as number
+        path: 'interface\[name=[^\]]+\]/state/oper-status$'
+        exclude: 'interface\[name=Mgmt'
+        steps: [{map: oper-status}]
+      # keep "enabled" and add enabled-value: 1/0 next to it; a client may
+      # also set enabled-value, which goes to the device as enabled
+      - name: enabled as 0/1
+        path: '/(config|state)/enabled$'
+        as: '{{.name}}-value'
+        reverse: true
+        deviceType: bool
+        steps: [{map: {values: {"true": 1, "false": 0}}}]
+      # bytes to bits
+      - name: octets as bits
+        path: '/state/counters/(in|out)-octets$'
+        as: '{{.name}}-bits'
+        steps: [{scale: {multiply: 8}}]
+      # text steps, chained
+      - name: short description
+        path: '/subinterface\[index=0\]/state/description$'
+        value: '\S'
+        steps: [trim, upper, {substr: {start: 0, length: 20}}, {replace: {from: " ", to: "_"}}]

@@ -2,13 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"text/template"
 	"time"
 
@@ -16,13 +16,20 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// Config is the proxy's YAML file. Targets are fixed at start (each is a
-// listener); everything else (profiles, rules, rewrites, vars) is reloaded
-// when the file changes.
+// Config is the proxy's YAML file. All of it is reloaded when the file
+// changes: targets are added, changed and removed live (see manager.go).
 type Config struct {
 	// TLS is the certificate the proxy serves. Empty: a self-signed one is
 	// generated at start (clients are expected to skip verification).
-	TLS      TLSConfig          `json:"tls"`
+	TLS TLSConfig `json:"tls"`
+	// DrainTimeout is how long a removed or changed listener or upstream
+	// keeps serving open calls (Subscribe streams) before they are closed.
+	// A Go duration; default 10s.
+	DrainTimeout string `json:"drainTimeout"`
+	// Schema gives the YANG models used to find list keys inside JSON values.
+	Schema SchemaConfig `json:"schema"`
+	// Maps are named value maps for conversions.
+	Maps     map[string]MapDef  `json:"maps"`
 	Targets  []Target           `json:"targets"`
 	Profiles map[string]Profile `json:"profiles"`
 }
@@ -30,6 +37,19 @@ type Config struct {
 type TLSConfig struct {
 	Cert string `json:"cert"`
 	Key  string `json:"key"`
+}
+
+// SchemaConfig points at YANG models. Relative paths are relative to the
+// config file.
+type SchemaConfig struct {
+	// Dirs are searched recursively for .yang files.
+	Dirs []string `json:"dirs"`
+	// Modules limits loading to these modules (and what they import).
+	// Empty: every .yang file in Dirs.
+	Modules []string `json:"modules"`
+	// ListKeys sets the keys of lists, as "[module:]a/b/list": [key, ...].
+	// It wins over the models and fills gaps in them.
+	ListKeys map[string][]string `json:"listKeys"`
 }
 
 // Target is one proxied device: the proxy listens on Listen and forwards to
@@ -42,11 +62,11 @@ type Target struct {
 	// certificate) or "insecure" (plaintext).
 	UpstreamTLS string `json:"upstreamTLS"`
 	Profile     string `json:"profile"`
-	// Vars are available to respond templates as {{.vars.<key>}}.
+	// Vars are available to respond and format templates as {{.vars.<key>}}.
 	Vars map[string]string `json:"vars"`
 }
 
-// Profile is a set of rewrites and rules shared by targets.
+// Profile is a set of rewrites, rules and conversions shared by targets.
 type Profile struct {
 	// Rewrites rename strings between the client's view and the device:
 	// requests get Client replaced with Device, replies the reverse. They
@@ -54,6 +74,9 @@ type Profile struct {
 	Rewrites []Rewrite `json:"rewrites"`
 	// Rules are checked in order; the first matching rule of a kind wins.
 	Rules []Rule `json:"rules"`
+	// Conversions change leaf values in replies (and, with Reverse, in Set
+	// requests). Every matching conversion applies, in order.
+	Conversions []Conversion `json:"conversions"`
 }
 
 type Rewrite struct {
@@ -97,6 +120,11 @@ type ErrorAction struct {
 // compiled is a validated Config, ready to use.
 type compiled struct {
 	cfg     *Config
+	dir     string // directory of the config file
+	drain   time.Duration
+	cert    *tls.Certificate // nil: self-signed
+	schema  *schema
+	maps    map[string]*cMap
 	targets map[string]*cTarget
 }
 
@@ -104,6 +132,8 @@ type cTarget struct {
 	Target
 	toDevice, toClient rewriter
 	rules              []*cRule
+	convs              []*cConv
+	schema             *schema
 }
 
 type cRule struct {
@@ -137,7 +167,8 @@ func (r *cRule) render(t *cTarget) ([]byte, error) {
 	return bytes.TrimSpace(b.Bytes()), nil
 }
 
-func load(path string) (*compiled, error) {
+// parseConfig reads and decodes a config file without compiling it.
+func parseConfig(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -146,11 +177,61 @@ func load(path string) (*compiled, error) {
 	if err := yaml.UnmarshalStrict(raw, cfg); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	return compile(cfg)
+	return cfg, nil
 }
 
-func compile(cfg *Config) (*compiled, error) {
-	c := &compiled{cfg: cfg, targets: map[string]*cTarget{}}
+// load reads and compiles a config file. prev, if set, is the running config:
+// its YANG schema is reused when the models have not changed.
+func load(path string, prev *compiled) (*compiled, error) {
+	cfg, err := parseConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	return compile(cfg, filepath.Dir(path), prev)
+}
+
+// rel resolves p relative to the config file's directory.
+func rel(dir, p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(dir, p)
+}
+
+func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
+	c := &compiled{cfg: cfg, dir: dir, drain: 10 * time.Second, targets: map[string]*cTarget{}}
+	if cfg.DrainTimeout != "" {
+		d, err := time.ParseDuration(cfg.DrainTimeout)
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("drainTimeout: %q is not a duration like 10s", cfg.DrainTimeout)
+		}
+		c.drain = d
+	}
+	if cfg.TLS.Cert != "" || cfg.TLS.Key != "" {
+		cert, err := tls.LoadX509KeyPair(rel(dir, cfg.TLS.Cert), rel(dir, cfg.TLS.Key))
+		if err != nil {
+			return nil, fmt.Errorf("tls: %w", err)
+		}
+		c.cert = &cert
+	}
+	var prevSchema *schema
+	if prev != nil {
+		prevSchema = prev.schema
+	}
+	s, err := loadSchema(cfg.Schema, dir, prevSchema)
+	if err != nil {
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	c.schema = s
+
+	maps, err := compileMaps(cfg.Maps)
+	if err != nil {
+		return nil, err
+	}
+	c.maps = maps
+	usedMaps := map[string]bool{}
+
+	listens := map[string]string{}
 	for _, t := range cfg.Targets {
 		if t.Name == "" || t.Listen == "" || t.Upstream == "" {
 			return nil, fmt.Errorf("target %q: name, listen and upstream are required", t.Name)
@@ -158,12 +239,16 @@ func compile(cfg *Config) (*compiled, error) {
 		if _, dup := c.targets[t.Name]; dup {
 			return nil, fmt.Errorf("target %q: defined twice", t.Name)
 		}
+		if other, dup := listens[t.Listen]; dup && !strings.HasSuffix(t.Listen, ":0") {
+			return nil, fmt.Errorf("target %q: listen %q is also used by %q", t.Name, t.Listen, other)
+		}
+		listens[t.Listen] = t.Name
 		switch t.UpstreamTLS {
 		case "", "skip-verify", "insecure":
 		default:
 			return nil, fmt.Errorf("target %q: upstreamTLS must be skip-verify or insecure", t.Name)
 		}
-		ct := &cTarget{Target: t}
+		ct := &cTarget{Target: t, schema: s}
 		if t.Profile != "" {
 			p, ok := cfg.Profiles[t.Profile]
 			if !ok {
@@ -183,6 +268,13 @@ func compile(cfg *Config) (*compiled, error) {
 				}
 				ct.rules = append(ct.rules, r)
 			}
+			for i := range p.Conversions {
+				cv, err := compileConversion(p.Conversions[i], maps, usedMaps)
+				if err != nil {
+					return nil, fmt.Errorf("profile %q: %w", t.Profile, err)
+				}
+				ct.convs = append(ct.convs, cv)
+			}
 		}
 		// check respond templates render for this target
 		for _, r := range ct.rules {
@@ -193,6 +285,24 @@ func compile(cfg *Config) (*compiled, error) {
 			}
 		}
 		c.targets[t.Name] = ct
+	}
+	// profiles no target uses are still checked, so -check catches them
+	for name, p := range cfg.Profiles {
+		for i := range p.Rules {
+			if _, err := compileRule(p.Rules[i]); err != nil {
+				return nil, fmt.Errorf("profile %q: %w", name, err)
+			}
+		}
+		for i := range p.Conversions {
+			if _, err := compileConversion(p.Conversions[i], maps, usedMaps); err != nil {
+				return nil, fmt.Errorf("profile %q: %w", name, err)
+			}
+		}
+	}
+	for name := range maps {
+		if !usedMaps[name] {
+			warnf("Map is not used by any conversion", "map", name)
+		}
 	}
 	return c, nil
 }
@@ -252,62 +362,4 @@ func compileRule(r Rule) (*cRule, error) {
 		return nil, fmt.Errorf("rule %q: respond and filter only apply to get", r.Name)
 	}
 	return cr, nil
-}
-
-// store holds the current config and reloads it when the file changes.
-type store struct {
-	path string
-	mu   sync.RWMutex
-	cur  *compiled
-	mod  time.Time
-}
-
-func newStore(path string) (*store, error) {
-	c, err := load(path)
-	if err != nil {
-		return nil, err
-	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	return &store{path: path, cur: c, mod: fi.ModTime()}, nil
-}
-
-func (s *store) target(name string) *cTarget {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.cur.targets[name]
-}
-
-// watch reloads the file when its modification time changes. A broken file
-// is logged and the previous config kept.
-func (s *store) watch(every time.Duration) {
-	for range time.Tick(every) {
-		fi, err := os.Stat(s.path)
-		if err != nil || fi.ModTime().Equal(s.mod) {
-			continue
-		}
-		s.mod = fi.ModTime()
-		c, err := load(s.path)
-		if err != nil {
-			slog.Error("Config not reloaded, keeping the previous one", "error", err)
-			continue
-		}
-		s.mu.Lock()
-		old := s.cur
-		s.cur = c
-		s.mu.Unlock()
-		for name := range old.targets {
-			if _, ok := c.targets[name]; !ok {
-				slog.Warn("Target removed from the config; its listener keeps the last rules until restart", "target", name)
-			}
-		}
-		for name, t := range c.targets {
-			if o, ok := old.targets[name]; !ok || o.Listen != t.Listen || o.Upstream != t.Upstream || o.UpstreamTLS != t.UpstreamTLS {
-				slog.Warn("Target listener or upstream changed; restart to apply", "target", name)
-			}
-		}
-		slog.Info("Config reloaded", "path", s.path)
-	}
 }

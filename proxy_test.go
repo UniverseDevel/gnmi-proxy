@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ygot/ygot"
@@ -15,32 +18,68 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// fakeDevice answers every Get path with a fixed interface list and records
-// the last Set and the caller's username.
+// fakeDevice answers every Get path with val (default: a fixed interface
+// list), streams an update every 20ms to subscribers, and records the last
+// Get and Set and the caller's username.
 type fakeDevice struct {
 	gnmipb.UnimplementedGNMIServer
+	val      string
+	mu       sync.Mutex
+	lastGet  *gnmipb.GetRequest
 	lastSet  *gnmipb.SetRequest
 	lastUser string
-	gets     int
+	gets     atomic.Int64
 }
 
+const ifConfigs = `{"interface-configuration":[{"interface-name":"MgmtEth0/RP0/CPU0/0"},{"interface-name":"GigabitEthernet0/0/0/0"},{"interface-name":"GigabitEthernet0/0/0/1"}]}`
+
 func (f *fakeDevice) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.GetResponse, error) {
-	f.gets++
+	f.gets.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastGet = req
 	md, _ := metadata.FromIncomingContext(ctx)
 	if u := md.Get("username"); len(u) > 0 {
 		f.lastUser = u[0]
 	}
+	val := f.val
+	if val == "" {
+		val = ifConfigs
+	}
 	res := &gnmipb.GetResponse{}
 	for _, p := range req.GetPath() {
-		val := `{"interface-configuration":[{"interface-name":"MgmtEth0/RP0/CPU0/0"},{"interface-name":"GigabitEthernet0/0/0/0"},{"interface-name":"GigabitEthernet0/0/0/1"}]}`
-		res.Notification = append(res.Notification, &gnmipb.Notification{Update: []*gnmipb.Update{{
+		res.Notification = append(res.Notification, &gnmipb.Notification{Prefix: req.GetPrefix(), Update: []*gnmipb.Update{{
 			Path: p, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(val)}},
 		}}})
 	}
 	return res, nil
 }
 
+func (f *fakeDevice) Subscribe(st gnmipb.GNMI_SubscribeServer) error {
+	if _, err := st.Recv(); err != nil {
+		return err
+	}
+	tk := time.NewTicker(20 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		select {
+		case <-st.Context().Done():
+			return nil
+		case <-tk.C:
+			n := &gnmipb.Notification{Update: []*gnmipb.Update{{
+				Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{{Name: "x"}}},
+				Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: "v"}},
+			}}}
+			if err := st.Send(&gnmipb.SubscribeResponse{Response: &gnmipb.SubscribeResponse_Update{Update: n}}); err != nil {
+				return err
+			}
+		}
+	}
+}
+
 func (f *fakeDevice) Set(_ context.Context, req *gnmipb.SetRequest) (*gnmipb.SetResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lastSet = req
 	return &gnmipb.SetResponse{}, nil
 }
@@ -75,6 +114,12 @@ profiles:
 func setup(t *testing.T) (*fakeDevice, gnmipb.GNMIClient) {
 	t.Helper()
 	dev := &fakeDevice{}
+	return dev, setupWith(t, testConfig, dev)
+}
+
+// startDevice serves dev on a free local port and returns its address.
+func startDevice(t *testing.T, dev *fakeDevice) string {
+	t.Helper()
 	devLis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -83,18 +128,24 @@ func setup(t *testing.T) (*fakeDevice, gnmipb.GNMIClient) {
 	gnmipb.RegisterGNMIServer(devSrv, dev)
 	go devSrv.Serve(devLis) //nolint:errcheck
 	t.Cleanup(devSrv.Stop)
+	return devLis.Addr().String()
+}
 
+// setupWith runs the proxy for target r1 of config (its upstream replaced
+// with dev) and returns a client for it.
+func setupWith(t *testing.T, config string, dev *fakeDevice) gnmipb.GNMIClient {
+	t.Helper()
 	cfg := new(Config)
-	if err := yaml.UnmarshalStrict([]byte(testConfig), cfg); err != nil {
+	if err := yaml.UnmarshalStrict([]byte(config), cfg); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Targets[0].Upstream = devLis.Addr().String()
-	c, err := compile(cfg)
+	cfg.Targets[0].Upstream = startDevice(t, dev)
+	c, err := compile(cfg, ".", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := &store{cur: c}
-	p, err := newProxy("r1", s)
+	p, err := newProxy("r1", s, c.targets["r1"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +162,7 @@ func setup(t *testing.T) (*fakeDevice, gnmipb.GNMIClient) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return dev, gnmipb.NewGNMIClient(conn)
+	return gnmipb.NewGNMIClient(conn)
 }
 
 func path(t *testing.T, s string) *gnmipb.Path {
@@ -144,8 +195,8 @@ func TestGet(t *testing.T) {
 	if want := `{"interface-configuration":[{"interface-name":"HundredGigE0/0/0/0"},{"interface-name":"HundredGigE0/0/0/1"}]}`; ifs != want {
 		t.Errorf("interfaces: got %s, want %s", ifs, want)
 	}
-	if dev.gets != 1 {
-		t.Errorf("device Gets: got %d, want 1 (inventory answered by the proxy)", dev.gets)
+	if dev.gets.Load() != 1 {
+		t.Errorf("device Gets: got %d, want 1 (inventory answered by the proxy)", dev.gets.Load())
 	}
 	if dev.lastUser != "clab" {
 		t.Errorf("username not forwarded: got %q", dev.lastUser)
@@ -191,7 +242,7 @@ func TestCompileErrors(t *testing.T) {
 		if err := yaml.UnmarshalStrict([]byte(cfg), c); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if _, err := compile(c); err == nil {
+		if _, err := compile(c, ".", nil); err == nil {
 			t.Errorf("%s: compile succeeded, want an error", name)
 		}
 	}

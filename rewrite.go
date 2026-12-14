@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"regexp"
 	"sort"
 	"strings"
@@ -123,8 +122,9 @@ func (rw rewriter) notification(n *gnmipb.Notification) *gnmipb.Notification {
 // filterJSON drops, from every list named list (also "module:list"), the
 // entries whose field is a string matching drop.
 func filterJSON(b []byte, list, field string, drop *regexp.Regexp) ([]byte, bool, error) {
-	var v any
-	if err := json.Unmarshal(b, &v); err != nil {
+	// UseNumber: counters above 2^53 must not pass through float64
+	v, err := decodeJSON(b)
+	if err != nil {
 		return b, false, err
 	}
 	changed := false
@@ -164,7 +164,7 @@ func filterJSON(b []byte, list, field string, drop *regexp.Regexp) ([]byte, bool
 	if !changed {
 		return b, false, nil
 	}
-	out, err := json.Marshal(v)
+	out, err := encodeJSON(v)
 	return out, true, err
 }
 
