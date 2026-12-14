@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: gnmi-proxy
+  labels: {app.kubernetes.io/name: gnmi-proxy}
+spec:
+  # LoadBalancer or NodePort for clients outside the cluster
+  type: ClusterIP
+  selector: {app.kubernetes.io/name: gnmi-proxy}
+  ports:
+    - {name: gnmi, port: 57400, targetPort: gnmi}
+    - {name: admin, port: 9090, targetPort: admin}

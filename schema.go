@@ -21,6 +21,9 @@ import (
 type schema struct {
 	keys      map[string][]string // "module:/a/b" and "/a/b"
 	ambiguous map[string]bool     // "/a/b" with different keys in different modules
+	types     map[string]string   // leaf base types, same forms; only withTypes
+	tambig    map[string]bool
+	withTypes bool
 	override  map[string][]string // from listKeys, same forms
 	print     string              // fingerprint of the settings and files
 	files     int
@@ -83,6 +86,31 @@ func (s *schema) listKeys(module string, names []string) []string {
 	return nil
 }
 
+// leafType returns the YANG base type of the leaf at names, or "" if unknown.
+func (s *schema) leafType(module string, names []string) string {
+	if s == nil || !s.withTypes {
+		return ""
+	}
+	p := "/" + strings.Join(names, "/")
+	if module != "" {
+		if ty, ok := s.types[module+":"+p]; ok {
+			return ty
+		}
+	}
+	if !s.tambig[p] {
+		if ty, ok := s.types[p]; ok {
+			return ty
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.warned["type "+module+":"+p] {
+		s.warned["type "+module+":"+p] = true
+		slog.Warn("Leaf type unknown; yangType conversions skip it", "module", module, "leaf", p)
+	}
+	return ""
+}
+
 // splitSchemaPath turns "[module:]a/b/c" (or "/a/mod:b/c") into the module
 // and the element names without prefixes.
 func splitSchemaPath(p string) (string, []string) {
@@ -104,7 +132,7 @@ func splitSchemaPath(p string) (string, []string) {
 
 // loadSchema reads the models in sc. If prev was built from the same
 // settings and unchanged files, it is returned as is.
-func loadSchema(sc SchemaConfig, dir string, prev *schema) (*schema, error) {
+func loadSchema(sc SchemaConfig, dir string, prev *schema, withTypes bool) (*schema, error) {
 	if len(sc.Dirs) == 0 && len(sc.ListKeys) == 0 {
 		if len(sc.Modules) > 0 {
 			return nil, fmt.Errorf("modules needs dirs")
@@ -123,11 +151,13 @@ func loadSchema(sc SchemaConfig, dir string, prev *schema) (*schema, error) {
 	if err != nil {
 		return nil, err
 	}
+	print += fmt.Sprintf("|types=%v", withTypes)
 	if prev != nil && prev.print == print {
 		return prev, nil
 	}
 
-	s := &schema{keys: map[string][]string{}, ambiguous: map[string]bool{}, override: map[string][]string{}, print: print, files: len(files), warned: map[string]bool{}}
+	s := &schema{keys: map[string][]string{}, ambiguous: map[string]bool{}, override: map[string][]string{}, print: print, files: len(files), warned: map[string]bool{},
+		types: map[string]string{}, tambig: map[string]bool{}, withTypes: withTypes && len(files) > 0}
 	for p, k := range sc.ListKeys {
 		module, names := splitSchemaPath(p)
 		if len(names) == 0 || len(k) == 0 {
@@ -174,6 +204,7 @@ func loadSchema(sc SchemaConfig, dir string, prev *schema) (*schema, error) {
 
 	seen := map[*yang.Module]bool{}
 	byPath := map[string]string{} // "/a/b" -> keys seen first
+	typePath := map[string]string{}
 	for _, m := range ms.Modules {
 		if seen[m] {
 			continue
@@ -187,7 +218,7 @@ func loadSchema(sc SchemaConfig, dir string, prev *schema) (*schema, error) {
 					slog.Debug("YANG module skipped", "module", m.Name, "error", r)
 				}
 			}()
-			s.walk(yang.ToEntry(m), m.Name, nil, byPath)
+			s.walk(yang.ToEntry(m), m.Name, nil, byPath, typePath)
 		}()
 	}
 	if s.errors > 0 {
@@ -196,14 +227,25 @@ func loadSchema(sc SchemaConfig, dir string, prev *schema) (*schema, error) {
 	return s, nil
 }
 
-func (s *schema) walk(e *yang.Entry, module string, names []string, byPath map[string]string) {
+func (s *schema) walk(e *yang.Entry, module string, names []string, byPath, typePath map[string]string) {
 	for _, name := range sortedKeys(e.Dir) {
 		c := e.Dir[name]
 		if c.IsChoice() || c.IsCase() {
-			s.walk(c, module, names, byPath)
+			s.walk(c, module, names, byPath, typePath)
 			continue
 		}
 		n := append(append([]string{}, names...), c.Name)
+		if s.withTypes && (c.IsLeaf() || c.IsLeafList()) && c.Type != nil {
+			ty := c.Type.Kind.String()
+			p := "/" + strings.Join(n, "/")
+			s.types[module+":"+p] = ty
+			if first, ok := typePath[p]; !ok {
+				typePath[p] = ty
+				s.types[p] = ty
+			} else if first != ty {
+				s.tambig[p] = true
+			}
+		}
 		if c.IsList() && c.Key != "" {
 			keys := strings.Fields(c.Key)
 			p := "/" + strings.Join(n, "/")
@@ -216,7 +258,7 @@ func (s *schema) walk(e *yang.Entry, module string, names []string, byPath map[s
 			}
 		}
 		if c.IsDir() {
-			s.walk(c, module, n, byPath)
+			s.walk(c, module, n, byPath, typePath)
 		}
 	}
 }

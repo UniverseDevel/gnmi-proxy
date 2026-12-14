@@ -1,0 +1,24 @@
+# Config for the proxy node of gnmi-proxy.clab.yaml. Containerlab node names
+# resolve inside the lab network. The client's login is passed to the device.
+admin:
+  listen: ":9090"            # /healthz, /readyz, /metrics (no config API without TLS)
+targets:
+  - name: srl1
+    listen: ":57400"
+    upstream: "srl1:57400"
+    hosts: [srl1.lab.example.com, srl1]
+    profile: srl
+  - name: srl2
+    listen: ":57400"
+    upstream: "srl2:57400"
+    hosts: [srl2.lab.example.com, srl2]
+    profile: srl
+profiles:
+  srl:
+    conversions:
+      - name: oper-status as number
+        path: '/oper-state$'
+        as: '{{.name}}-value'
+        steps: [{map: {values: {up: 1, down: 0}, default: -1}}]
+    sensitive:
+      paths: ['/password$', '/hashed-password$']

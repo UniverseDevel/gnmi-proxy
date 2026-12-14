@@ -34,6 +34,7 @@ type proxy struct {
 // upstream changes.
 type upstream struct {
 	key  string
+	addr string
 	conn *grpc.ClientConn
 	cli  gnmipb.GNMIClient
 }
@@ -49,7 +50,7 @@ func dial(t *cTarget) (*upstream, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &upstream{key: upstreamKey(t), conn: conn, cli: gnmipb.NewGNMIClient(conn)}, nil
+	return &upstream{key: upstreamKey(t), addr: t.Upstream, conn: conn, cli: gnmipb.NewGNMIClient(conn)}, nil
 }
 
 func newProxy(name string, s *store, t *cTarget) (*proxy, error) {
@@ -112,20 +113,27 @@ func outCtx(ctx context.Context) context.Context {
 	return metadata.NewOutgoingContext(ctx, out)
 }
 
-func (p *proxy) Capabilities(ctx context.Context, req *gnmipb.CapabilityRequest) (*gnmipb.CapabilityResponse, error) {
+// count records a finished call in the metrics.
+func (p *proxy) count(method string, err error) {
+	mRPCs.WithLabelValues(p.name, method, status.Code(err).String()).Inc()
+}
+
+func (p *proxy) Capabilities(ctx context.Context, req *gnmipb.CapabilityRequest) (res *gnmipb.CapabilityResponse, err error) {
+	defer func() { p.count("Capabilities", err) }()
 	return p.client().Capabilities(outCtx(ctx), req)
 }
 
 // errorRule returns the status of the first error rule matching one of the
 // paths for op, if any.
-func errorRule(t *cTarget, op string, paths []string) error {
+func errorRule(t *cTarget, op string, paths, shown []string) error {
 	for _, r := range t.rules {
 		if r.Error == nil {
 			continue
 		}
-		for _, ps := range paths {
+		for i, ps := range paths {
 			if r.matches(ps, op) {
-				slog.Info("Rule returned an error", "target", t.Name, "rule", r.Name, "op", op, "path", ps)
+				slog.Info("Rule returned an error", "target", t.Name, "rule", r.Name, "op", op, "path", shown[i])
+				mRuleHits.WithLabelValues(t.Name, r.Name, "error").Inc()
 				return status.Error(r.code, r.Error.Message)
 			}
 		}
@@ -133,13 +141,16 @@ func errorRule(t *cTarget, op string, paths []string) error {
 	return nil
 }
 
-func (p *proxy) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.GetResponse, error) {
+func (p *proxy) Get(ctx context.Context, req *gnmipb.GetRequest) (res *gnmipb.GetResponse, err error) {
+	defer func() { p.count("Get", err) }()
 	t := p.target()
 	paths := make([]string, len(req.GetPath()))
+	shown := make([]string, len(req.GetPath()))
 	for i, pa := range req.GetPath() {
 		paths[i] = pathString(req.GetPrefix(), pa)
+		shown[i] = t.showPath(req.GetPrefix(), pa)
 	}
-	if err := errorRule(t, "get", paths); err != nil {
+	if err := errorRule(t, "get", paths, shown); err != nil {
 		return nil, err
 	}
 
@@ -169,7 +180,8 @@ func (p *proxy) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.GetRes
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-		slog.Debug("Answered from rule", "target", t.Name, "rule", resp.Name, "path", ps)
+		slog.Debug("Answered from rule", "target", t.Name, "rule", resp.Name, "path", shown[i])
+		mRuleHits.WithLabelValues(t.Name, resp.Name, "respond").Inc()
 		notifs[i] = t.convertNotification(&gnmipb.Notification{
 			Timestamp: time.Now().UnixNano(),
 			Prefix:    req.GetPrefix(),
@@ -190,9 +202,9 @@ func (p *proxy) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.GetRes
 	for _, i := range fwd {
 		up.Path = append(up.Path, t.toDevice.path(ask[i]))
 	}
-	res, err := p.client().Get(outCtx(ctx), up)
+	res, err = p.client().Get(outCtx(ctx), up)
 	if err != nil {
-		slog.Debug("Device returned an error", "target", t.Name, "paths", paths, "error", err)
+		slog.Debug("Device returned an error", "target", t.Name, "paths", shown, "error", err)
 		return nil, err
 	}
 	if len(res.GetNotification()) != len(fwd) {
@@ -223,7 +235,8 @@ func (p *proxy) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.GetRes
 					continue
 				}
 				if changed {
-					slog.Debug("Filtered reply", "target", t.Name, "rule", r.Name, "path", paths[i])
+					slog.Debug("Filtered reply", "target", t.Name, "rule", r.Name, "path", shown[i])
+					mRuleHits.WithLabelValues(t.Name, r.Name, "filter").Inc()
 					n.Update[k].Val = withJSON(u.GetVal(), out)
 				}
 			}
@@ -237,34 +250,58 @@ func (p *proxy) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.GetRes
 	return &gnmipb.GetResponse{Notification: notifs}, nil
 }
 
-func (p *proxy) Set(ctx context.Context, req *gnmipb.SetRequest) (*gnmipb.SetResponse, error) {
+func (p *proxy) Set(ctx context.Context, req *gnmipb.SetRequest) (res *gnmipb.SetResponse, err error) {
+	defer func() { p.count("Set", err) }()
 	t := p.target()
-	var paths []string
+	pre := req.GetPrefix()
+	var paths, shown []string
 	for _, d := range req.GetDelete() {
-		paths = append(paths, pathString(req.GetPrefix(), d))
+		paths = append(paths, pathString(pre, d))
+		shown = append(shown, t.showPath(pre, d))
 	}
 	for _, u := range append(append(append([]*gnmipb.Update{}, req.GetReplace()...), req.GetUpdate()...), req.GetUnionReplace()...) {
-		paths = append(paths, pathString(req.GetPrefix(), u.GetPath()))
+		paths = append(paths, pathString(pre, u.GetPath()))
+		shown = append(shown, t.showPath(pre, u.GetPath()))
 	}
-	if err := errorRule(t, "set", paths); err != nil {
+	if err := errorRule(t, "set", paths, shown); err != nil {
 		return nil, err
 	}
-	pre := req.GetPrefix()
 	up := &gnmipb.SetRequest{Prefix: t.toDevice.path(pre), Extension: req.GetExtension()}
 	for _, d := range req.GetDelete() {
+		if err := t.sens.checkKeys(pre, d); err != nil {
+			return nil, err
+		}
 		up.Delete = append(up.Delete, t.toDevice.path(t.reverseDelete(pre, d)))
 	}
-	for _, u := range req.GetReplace() {
-		up.Replace = append(up.Replace, t.toDevice.update(t.reverseUpdate(pre, u)))
+	// masked values a client read back never reach the device
+	guard := func(us []*gnmipb.Update, replace bool) ([]*gnmipb.Update, error) {
+		var out []*gnmipb.Update
+		for _, u := range us {
+			g, err := t.guardSet(pre, u, replace)
+			if err != nil {
+				return nil, err
+			}
+			if g != nil {
+				out = append(out, t.toDevice.update(t.reverseUpdate(pre, g)))
+			}
+		}
+		return out, nil
 	}
-	for _, u := range req.GetUpdate() {
-		up.Update = append(up.Update, t.toDevice.update(t.reverseUpdate(pre, u)))
+	if up.Replace, err = guard(req.GetReplace(), true); err != nil {
+		return nil, err
 	}
-	for _, u := range req.GetUnionReplace() {
-		up.UnionReplace = append(up.UnionReplace, t.toDevice.update(t.reverseUpdate(pre, u)))
+	if up.Update, err = guard(req.GetUpdate(), false); err != nil {
+		return nil, err
 	}
-	slog.Debug("Forwarding Set", "target", t.Name, "paths", paths)
-	res, err := p.client().Set(outCtx(ctx), up)
+	if up.UnionReplace, err = guard(req.GetUnionReplace(), true); err != nil {
+		return nil, err
+	}
+	if len(up.Delete)+len(up.Replace)+len(up.Update)+len(up.UnionReplace) == 0 {
+		slog.Info("Set left nothing to send after masked values were left out", "target", t.Name)
+		return &gnmipb.SetResponse{Prefix: pre, Timestamp: time.Now().UnixNano()}, nil
+	}
+	slog.Debug("Forwarding Set", "target", t.Name, "paths", shown)
+	res, err = p.client().Set(outCtx(ctx), up)
 	if err != nil {
 		return nil, err
 	}
@@ -276,6 +313,15 @@ func (p *proxy) Set(ctx context.Context, req *gnmipb.SetRequest) (*gnmipb.SetRes
 }
 
 func (p *proxy) Subscribe(stream gnmipb.GNMI_SubscribeServer) error {
+	return p.subscribe(stream, nil)
+}
+
+// subscribe proxies a Subscribe stream; first, if set, is the first request,
+// already read by the router.
+func (p *proxy) subscribe(stream gnmipb.GNMI_SubscribeServer, first *gnmipb.SubscribeRequest) (err error) {
+	defer func() { p.count("Subscribe", err) }()
+	mStreams.WithLabelValues(p.name).Inc()
+	defer mStreams.WithLabelValues(p.name).Dec()
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	up, err := p.client().Subscribe(outCtx(ctx))
@@ -290,7 +336,11 @@ func (p *proxy) Subscribe(stream gnmipb.GNMI_SubscribeServer) error {
 	errc := make(chan error, 2)
 	go func() {
 		for {
-			req, err := stream.Recv()
+			req, err := first, error(nil)
+			first = nil
+			if req == nil {
+				req, err = stream.Recv()
+			}
 			if err == io.EOF {
 				_ = up.CloseSend()
 				return

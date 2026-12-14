@@ -16,4 +16,14 @@ jobs:
       - run: go build -o bin/ .
       - name: example configs load
         if: runner.os == 'Linux'
-        run: for f in examples/*.yaml; do go run . -check -config "$f"; done
+        run: |
+          go build -o bin/ .
+          for f in $(find examples -name '*.yaml' ! -name '*.clab.yaml') deploy/kubernetes/proxy.yaml; do
+            bin/gnmi-proxy -check -config "$f"
+          done
+      - name: kustomize renders
+        if: runner.os == 'Linux'
+        run: kubectl kustomize deploy/kubernetes > /dev/null
+      - name: image builds
+        if: runner.os == 'Linux'
+        run: docker build --build-arg VERSION=ci -t gnmi-proxy:ci . && docker run --rm gnmi-proxy:ci -version

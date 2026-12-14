@@ -17,6 +17,16 @@ maps:
     default: -1
     ignoreCase: true
 
+# Named path lists, used by conversions and sensitive as {use: name}; a set
+# may use other sets.
+pathSets:
+  physical-ports: ['interface\[name=(Ethernet|HundredGigE)[^\]]*\]/']
+  admin-status: ['/state/admin-status$']
+
+# Named step lists, used as a step: {use: name}.
+pipelines:
+  as-state-number: [trim, {map: oper-status}]
+
 targets:
   - {name: r1, listen: ":57801", upstream: "192.0.2.41:9339", profile: monitoring}
 
@@ -46,3 +56,13 @@ profiles:
         path: '/subinterface\[index=0\]/state/description$'
         value: '\S'
         steps: [trim, upper, {substr: {start: 0, length: 20}}, {replace: {from: " ", to: "_"}}]
+      # reuse: paths and exclude take regexes and {use: pathSet}
+      - name: admin status as number
+        paths: [{use: admin-status}]
+        exclude: [{use: physical-ports}]
+        as: '{{.name}}-value'
+        steps: [{use: as-state-number}]
+    # values of these leaves become "***" (null and "" stay); a Set that
+    # sends "***" back leaves the leaf unchanged
+    sensitive:
+      paths: ['/(password|secret|community)$', '/authentication/.*key$']

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -26,17 +27,32 @@ type Config struct {
 	// keeps serving open calls (Subscribe streams) before they are closed.
 	// A Go duration; default 10s.
 	DrainTimeout string `json:"drainTimeout"`
-	// Schema gives the YANG models used to find list keys inside JSON values.
+	// Admin is the HTTP endpoint for health, metrics and the config API.
+	Admin AdminConfig `json:"admin"`
+	// Schema gives the YANG models used to find list keys (and leaf types)
+	// inside JSON values.
 	Schema SchemaConfig `json:"schema"`
-	// Maps are named value maps for conversions.
-	Maps     map[string]MapDef  `json:"maps"`
-	Targets  []Target           `json:"targets"`
-	Profiles map[string]Profile `json:"profiles"`
+	// Maps, PathSets and Pipelines are named parts that conversions and
+	// sensitive sections refer to.
+	Maps      map[string]MapDef   `json:"maps"`
+	PathSets  map[string]Patterns `json:"pathSets"`
+	Pipelines map[string][]Step   `json:"pipelines"`
+	Targets   []Target            `json:"targets"`
+	Profiles  map[string]Profile  `json:"profiles"`
 }
 
 type TLSConfig struct {
 	Cert string `json:"cert"`
 	Key  string `json:"key"`
+	// Certs are served instead of Cert to clients asking (TLS SNI) for one
+	// of their hosts.
+	Certs []HostCert `json:"certs"`
+}
+
+type HostCert struct {
+	Hosts []string `json:"hosts"`
+	Cert  string   `json:"cert"`
+	Key   string   `json:"key"`
 }
 
 // SchemaConfig points at YANG models. Relative paths are relative to the
@@ -64,6 +80,13 @@ type Target struct {
 	Profile     string `json:"profile"`
 	// Vars are available to respond and format templates as {{.vars.<key>}}.
 	Vars map[string]string `json:"vars"`
+	// Hosts are the names clients use for this target when several targets
+	// share Listen (gNMI target, :authority or TLS SNI); "*.suffix" allowed.
+	// A target without hosts is the default for its address.
+	Hosts []string `json:"hosts"`
+	// KeepTarget forwards a gNMI target that was used for routing; by
+	// default it is removed before the request goes to the device.
+	KeepTarget bool `json:"keepTarget"`
 }
 
 // Profile is a set of rewrites, rules and conversions shared by targets.
@@ -77,6 +100,9 @@ type Profile struct {
 	// Conversions change leaf values in replies (and, with Reverse, in Set
 	// requests). Every matching conversion applies, in order.
 	Conversions []Conversion `json:"conversions"`
+	// Sensitive leaves are masked in everything a client receives, before
+	// any conversion.
+	Sensitive *Sensitive `json:"sensitive"`
 }
 
 type Rewrite struct {
@@ -120,12 +146,21 @@ type ErrorAction struct {
 // compiled is a validated Config, ready to use.
 type compiled struct {
 	cfg     *Config
+	raw     []byte // the file as loaded
+	hash    string // "sha256:<hex>" of raw
 	dir     string // directory of the config file
 	drain   time.Duration
 	cert    *tls.Certificate // nil: self-signed
+	certs   []hostCert
+	admin   *cAdmin
 	schema  *schema
 	maps    map[string]*cMap
 	targets map[string]*cTarget
+}
+
+type hostCert struct {
+	hosts []string
+	cert  *tls.Certificate
 }
 
 type cTarget struct {
@@ -133,6 +168,7 @@ type cTarget struct {
 	toDevice, toClient rewriter
 	rules              []*cRule
 	convs              []*cConv
+	sens               *cSens
 	schema             *schema
 }
 
@@ -167,28 +203,50 @@ func (r *cRule) render(t *cTarget) ([]byte, error) {
 	return bytes.TrimSpace(b.Bytes()), nil
 }
 
+// parseBytes decodes a config without compiling it.
+func parseBytes(raw []byte, name string) (*Config, error) {
+	cfg := new(Config)
+	if err := yaml.UnmarshalStrict(raw, cfg); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return cfg, nil
+}
+
 // parseConfig reads and decodes a config file without compiling it.
 func parseConfig(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	cfg := new(Config)
-	if err := yaml.UnmarshalStrict(raw, cfg); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	return cfg, nil
+	return parseBytes(raw, path)
 }
 
 // load reads and compiles a config file. prev, if set, is the running config:
 // its YANG schema is reused when the models have not changed.
 func load(path string, prev *compiled) (*compiled, error) {
-	cfg, err := parseConfig(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return compile(cfg, filepath.Dir(path), prev)
+	return loadBytes(raw, path, prev)
 }
+
+// loadBytes compiles raw as if it were the file at path.
+func loadBytes(raw []byte, path string, prev *compiled) (*compiled, error) {
+	cfg, err := parseBytes(raw, path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := compile(cfg, filepath.Dir(path), prev)
+	if err != nil {
+		return nil, err
+	}
+	c.raw = raw
+	c.hash = rawHash(raw)
+	return c, nil
+}
+
+func rawHash(raw []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) }
 
 // rel resolves p relative to the config file's directory.
 func rel(dir, p string) string {
@@ -214,11 +272,32 @@ func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
 		}
 		c.cert = &cert
 	}
+	for i, hc := range cfg.TLS.Certs {
+		if len(hc.Hosts) == 0 {
+			return nil, fmt.Errorf("tls.certs[%d]: hosts is empty", i)
+		}
+		for _, h := range hc.Hosts {
+			if err := checkHost(h); err != nil {
+				return nil, fmt.Errorf("tls.certs[%d]: %w", i, err)
+			}
+		}
+		cert, err := tls.LoadX509KeyPair(rel(dir, hc.Cert), rel(dir, hc.Key))
+		if err != nil {
+			return nil, fmt.Errorf("tls.certs[%d]: %w", i, err)
+		}
+		c.certs = append(c.certs, hostCert{hosts: lowerAll(hc.Hosts), cert: &cert})
+	}
+	admin, err := compileAdmin(cfg.Admin, dir)
+	if err != nil {
+		return nil, fmt.Errorf("admin: %w", err)
+	}
+	c.admin = admin
+
 	var prevSchema *schema
 	if prev != nil {
 		prevSchema = prev.schema
 	}
-	s, err := loadSchema(cfg.Schema, dir, prevSchema)
+	s, err := loadSchema(cfg.Schema, dir, prevSchema, usesYangType(cfg))
 	if err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
@@ -229,9 +308,27 @@ func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
 		return nil, err
 	}
 	c.maps = maps
-	usedMaps := map[string]bool{}
+	l := &lib{maps: maps, pathSets: cfg.PathSets, pipelines: cfg.Pipelines, used: map[string]bool{}, schema: s}
+	for name, ps := range cfg.PathSets {
+		if len(ps) == 0 {
+			return nil, fmt.Errorf("pathSet %q is empty", name)
+		}
+		if _, err := l.regexes(Patterns{{Use: name}}, nil); err != nil {
+			return nil, fmt.Errorf("pathSet %q: %w", name, err)
+		}
+	}
+	for name, ss := range cfg.Pipelines {
+		if len(ss) == 0 {
+			return nil, fmt.Errorf("pipeline %q is empty", name)
+		}
+		if _, err := l.steps([]Step{{Op: "use", Arg: json.RawMessage(fmt.Sprintf("%q", name))}}, nil); err != nil {
+			return nil, fmt.Errorf("pipeline %q: %w", name, err)
+		}
+	}
 
-	listens := map[string]string{}
+	if err := checkListens(cfg.Targets); err != nil {
+		return nil, err
+	}
 	for _, t := range cfg.Targets {
 		if t.Name == "" || t.Listen == "" || t.Upstream == "" {
 			return nil, fmt.Errorf("target %q: name, listen and upstream are required", t.Name)
@@ -239,10 +336,6 @@ func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
 		if _, dup := c.targets[t.Name]; dup {
 			return nil, fmt.Errorf("target %q: defined twice", t.Name)
 		}
-		if other, dup := listens[t.Listen]; dup && !strings.HasSuffix(t.Listen, ":0") {
-			return nil, fmt.Errorf("target %q: listen %q is also used by %q", t.Name, t.Listen, other)
-		}
-		listens[t.Listen] = t.Name
 		switch t.UpstreamTLS {
 		case "", "skip-verify", "insecure":
 		default:
@@ -254,26 +347,8 @@ func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
 			if !ok {
 				return nil, fmt.Errorf("target %q: unknown profile %q", t.Name, t.Profile)
 			}
-			for _, rw := range p.Rewrites {
-				if rw.Device == "" || rw.Client == "" {
-					return nil, fmt.Errorf("profile %q: a rewrite needs device and client", t.Profile)
-				}
-				ct.toDevice = append(ct.toDevice, pair{rw.Client, rw.Device})
-				ct.toClient = append(ct.toClient, pair{rw.Device, rw.Client})
-			}
-			for i := range p.Rules {
-				r, err := compileRule(p.Rules[i])
-				if err != nil {
-					return nil, fmt.Errorf("profile %q: %w", t.Profile, err)
-				}
-				ct.rules = append(ct.rules, r)
-			}
-			for i := range p.Conversions {
-				cv, err := compileConversion(p.Conversions[i], maps, usedMaps)
-				if err != nil {
-					return nil, fmt.Errorf("profile %q: %w", t.Profile, err)
-				}
-				ct.convs = append(ct.convs, cv)
+			if err := compileProfile(ct, p, l); err != nil {
+				return nil, fmt.Errorf("profile %q: %w", t.Profile, err)
 			}
 		}
 		// check respond templates render for this target
@@ -288,23 +363,128 @@ func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
 	}
 	// profiles no target uses are still checked, so -check catches them
 	for name, p := range cfg.Profiles {
-		for i := range p.Rules {
-			if _, err := compileRule(p.Rules[i]); err != nil {
-				return nil, fmt.Errorf("profile %q: %w", name, err)
-			}
-		}
-		for i := range p.Conversions {
-			if _, err := compileConversion(p.Conversions[i], maps, usedMaps); err != nil {
-				return nil, fmt.Errorf("profile %q: %w", name, err)
-			}
+		if err := compileProfile(&cTarget{schema: s}, p, l); err != nil {
+			return nil, fmt.Errorf("profile %q: %w", name, err)
 		}
 	}
-	for name := range maps {
-		if !usedMaps[name] {
-			warnf("Map is not used by any conversion", "map", name)
+	for _, kind := range []struct {
+		name string
+		keys []string
+	}{{"Map", sortedKeys(maps)}, {"PathSet", sortedKeys(cfg.PathSets)}, {"Pipeline", sortedKeys(cfg.Pipelines)}} {
+		for _, k := range kind.keys {
+			if !l.used[strings.ToLower(kind.name)+":"+k] {
+				warnf(kind.name+" is not used by any conversion", "name", k)
+			}
 		}
 	}
 	return c, nil
+}
+
+func compileProfile(ct *cTarget, p Profile, l *lib) error {
+	for _, rw := range p.Rewrites {
+		if rw.Device == "" || rw.Client == "" {
+			return fmt.Errorf("a rewrite needs device and client")
+		}
+		ct.toDevice = append(ct.toDevice, pair{rw.Client, rw.Device})
+		ct.toClient = append(ct.toClient, pair{rw.Device, rw.Client})
+	}
+	for i := range p.Rules {
+		r, err := compileRule(p.Rules[i])
+		if err != nil {
+			return err
+		}
+		ct.rules = append(ct.rules, r)
+	}
+	for i := range p.Conversions {
+		cv, err := compileConversion(p.Conversions[i], l)
+		if err != nil {
+			return err
+		}
+		ct.convs = append(ct.convs, cv)
+	}
+	if p.Sensitive != nil {
+		s, err := compileSensitive(*p.Sensitive, l)
+		if err != nil {
+			return fmt.Errorf("sensitive: %w", err)
+		}
+		ct.sens = s
+	}
+	return nil
+}
+
+// checkListens allows targets to share a listen address only when they
+// can be told apart: at most one without hosts (the default), and no host
+// on two targets of one address.
+func checkListens(ts []Target) error {
+	byListen := map[string][]Target{}
+	for _, t := range ts {
+		if t.KeepTarget && len(t.Hosts) == 0 {
+			return fmt.Errorf("target %q: keepTarget needs hosts (it keeps the gNMI target a host was matched by)", t.Name)
+		}
+		if strings.HasSuffix(t.Listen, ":0") {
+			continue // tests: every :0 is its own port
+		}
+		byListen[t.Listen] = append(byListen[t.Listen], t)
+	}
+	for listen, group := range byListen {
+		def := ""
+		hosts := map[string]string{}
+		for _, t := range group {
+			if len(t.Hosts) == 0 {
+				if def != "" {
+					return fmt.Errorf("targets %q and %q share listen %q without hosts; give them hosts (at most one may have none)", def, t.Name, listen)
+				}
+				def = t.Name
+			}
+			for _, h := range t.Hosts {
+				if err := checkHost(h); err != nil {
+					return fmt.Errorf("target %q: %w", t.Name, err)
+				}
+				h = strings.ToLower(h)
+				if other, dup := hosts[h]; dup {
+					return fmt.Errorf("targets %q and %q on listen %q both have host %q", other, t.Name, listen, h)
+				}
+				hosts[h] = t.Name
+			}
+		}
+	}
+	return nil
+}
+
+func checkHost(h string) error {
+	n := strings.TrimPrefix(h, "*.")
+	if n == "" || strings.ContainsAny(n, "*/:[] ") {
+		return fmt.Errorf("host %q: a name or *.suffix, without port", h)
+	}
+	return nil
+}
+
+func lowerAll(ss []string) []string {
+	out := make([]string, len(ss))
+	for i, s := range ss {
+		out[i] = strings.ToLower(s)
+	}
+	return out
+}
+
+// hostMatches reports whether name matches the host pattern (exact or
+// "*.suffix", both lower case).
+func hostMatches(pattern, name string) bool {
+	if suf, ok := strings.CutPrefix(pattern, "*."); ok {
+		return strings.HasSuffix(name, "."+suf)
+	}
+	return pattern == name
+}
+
+func usesYangType(cfg *Config) bool {
+	for _, p := range cfg.Profiles {
+		for _, c := range p.Conversions {
+			if len(c.YangType) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func compileRule(r Rule) (*cRule, error) {

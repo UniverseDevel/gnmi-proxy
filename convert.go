@@ -23,9 +23,15 @@ import (
 // Value are regular expressions; the leaf path is the client's view, as
 // "origin:elem[key=value]/.../leaf", with list keys also inside JSON values.
 type Conversion struct {
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	Exclude string `json:"exclude"`
+	Name string `json:"name"`
+	Path string `json:"path"`
+	// Paths adds regexes and {use: pathSet}; any of Path and Paths selects.
+	Paths Patterns `json:"paths"`
+	// Exclude: a regex or a list like Paths.
+	Exclude Patterns `json:"exclude"`
+	// YangType only selects leaves of these YANG base types (boolean,
+	// uint64, enumeration, ...); needs schema.dirs.
+	YangType []string `json:"yangType"`
 	// Value only selects leaves whose current value matches.
 	Value string `json:"value"`
 	// As keeps the leaf and adds the converted value next to it under this
@@ -37,6 +43,145 @@ type Conversion struct {
 	// float or bool. Default: what the reversed steps give.
 	DeviceType string `json:"deviceType"`
 	Steps      []Step `json:"steps"`
+}
+
+// Pattern is a regex, or {use: name} for a named pathSet.
+type Pattern struct {
+	Regex string
+	Use   string
+}
+
+func (p *Pattern) UnmarshalJSON(b []byte) error {
+	if json.Unmarshal(b, &p.Regex) == nil {
+		return nil
+	}
+	var u struct {
+		Use string `json:"use"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&u); err != nil || u.Use == "" {
+		return fmt.Errorf("a path is a regex or {use: <pathSet>}")
+	}
+	p.Use = u.Use
+	return nil
+}
+
+func (p Pattern) MarshalJSON() ([]byte, error) {
+	if p.Use != "" {
+		return json.Marshal(map[string]string{"use": p.Use})
+	}
+	return json.Marshal(p.Regex)
+}
+
+// Patterns is a list of Pattern; a single string is accepted as well.
+type Patterns []Pattern
+
+func (ps *Patterns) UnmarshalJSON(b []byte) error {
+	var one string
+	if json.Unmarshal(b, &one) == nil {
+		if one != "" {
+			*ps = Patterns{{Regex: one}}
+		}
+		return nil
+	}
+	var list []Pattern
+	if err := json.Unmarshal(b, &list); err != nil {
+		return err
+	}
+	*ps = list
+	return nil
+}
+
+// lib holds the named parts conversions refer to, and records which are used.
+type lib struct {
+	maps      map[string]*cMap
+	pathSets  map[string]Patterns
+	pipelines map[string][]Step
+	used      map[string]bool // "map:x", "pathset:x", "pipeline:x"
+	schema    *schema
+}
+
+// regexes compiles patterns, expanding {use} (nested sets allowed, loops not).
+func (l *lib) regexes(ps Patterns, seen map[string]bool) ([]*regexp.Regexp, error) {
+	var out []*regexp.Regexp
+	for _, p := range ps {
+		if p.Use == "" {
+			if p.Regex == "" {
+				return nil, fmt.Errorf("empty path regex")
+			}
+			re, err := regexp.Compile(p.Regex)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, re)
+			continue
+		}
+		set, ok := l.pathSets[p.Use]
+		if !ok {
+			return nil, fmt.Errorf("unknown pathSet %q", p.Use)
+		}
+		if seen[p.Use] {
+			return nil, fmt.Errorf("pathSet %q uses itself", p.Use)
+		}
+		l.used["pathset:"+p.Use] = true
+		next := map[string]bool{p.Use: true}
+		for k := range seen {
+			next[k] = true
+		}
+		res, err := l.regexes(set, next)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, res...)
+	}
+	return out, nil
+}
+
+// steps compiles a step list, expanding {use: pipeline} inline.
+func (l *lib) steps(ss []Step, seen map[string]bool) ([]step, error) {
+	var out []step
+	for _, s := range ss {
+		if s.Op != "use" {
+			st, err := compileStep(s, l)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, st)
+			continue
+		}
+		var name string
+		if err := json.Unmarshal(s.Arg, &name); err != nil || name == "" {
+			return nil, fmt.Errorf("step use: needs a pipeline name")
+		}
+		pl, ok := l.pipelines[name]
+		if !ok {
+			return nil, fmt.Errorf("step use: unknown pipeline %q", name)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("pipeline %q uses itself", name)
+		}
+		l.used["pipeline:"+name] = true
+		next := map[string]bool{name: true}
+		for k := range seen {
+			next[k] = true
+		}
+		res, err := l.steps(pl, next)
+		if err != nil {
+			return nil, fmt.Errorf("pipeline %q: %w", name, err)
+		}
+		out = append(out, res...)
+	}
+	return out, nil
+}
+
+func anyMatch(res []*regexp.Regexp, s string) bool {
+	for _, re := range res {
+		if re.MatchString(s) {
+			return true
+		}
+	}
+	return false
 }
 
 // Step is one conversion step: a bare name ("upper") or {name: argument}.
@@ -86,19 +231,21 @@ type cMap struct {
 
 type cConv struct {
 	Conversion
-	path, exclude, value *regexp.Regexp
-	steps                []step
-	asPre, asSuf         string
-	asPattern            bool
-	cast                 *step
+	paths, exclude []*regexp.Regexp
+	value          *regexp.Regexp
+	yangTypes      map[string]bool
+	schema         *schema
+	steps          []step
+	asPre, asSuf   string
+	asPattern      bool
+	cast           *step
 }
 
-// env is what a step knows about the leaf it converts.
+// env is what a step knows about the leaf it converts: its target and
+// position.
 type env struct {
-	t    *cTarget
-	path string
-	name string
-	keys map[string]string
+	t *cTarget
+	pos
 }
 
 type step struct {
@@ -278,7 +425,7 @@ func toBool(v any, _ *env) (any, error) {
 
 var casts = map[string]func(any, *env) (any, error){"int": toInt, "float": toFloat, "string": toString, "bool": toBool}
 
-func compileStep(s Step, maps map[string]*cMap, used map[string]bool) (step, error) {
+func compileStep(s Step, l *lib) (step, error) {
 	switch s.Op {
 	case "upper", "lower", "trim":
 		if err := noArg(s); err != nil {
@@ -381,11 +528,11 @@ func compileStep(s Step, maps map[string]*cMap, used map[string]bool) (step, err
 		var m *cMap
 		var name string
 		if json.Unmarshal(s.Arg, &name) == nil {
-			m = maps[name]
+			m = l.maps[name]
 			if m == nil {
 				return step{}, fmt.Errorf("step map: unknown map %q", name)
 			}
-			used[name] = true
+			l.used["map:"+name] = true
 		} else {
 			var d MapDef
 			if err := decodeArg(s, &d); err != nil {
@@ -466,43 +613,66 @@ func compileStep(s Step, maps map[string]*cMap, used map[string]bool) (step, err
 			return b.String(), nil
 		}}, nil
 	}
-	return step{}, fmt.Errorf("unknown step %q (upper, lower, trim, substr, replace, regexReplace, prepend, append, map, scale, toInt, toFloat, toString, toBool, format)", s.Op)
+	return step{}, fmt.Errorf("unknown step %q (upper, lower, trim, substr, replace, regexReplace, prepend, append, map, scale, toInt, toFloat, toString, toBool, format, use)", s.Op)
 }
 
-func compileConversion(c Conversion, maps map[string]*cMap, used map[string]bool) (*cConv, error) {
-	if c.Path == "" {
-		return nil, fmt.Errorf("conversion %q: path is required", c.Name)
+// yangBaseTypes are the names yangType accepts.
+var yangBaseTypes = map[string]bool{
+	"binary": true, "bits": true, "boolean": true, "decimal64": true, "empty": true, "enumeration": true,
+	"identityref": true, "instance-identifier": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"leafref": true, "string": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "union": true,
+}
+
+func compileConversion(c Conversion, l *lib) (*cConv, error) {
+	if c.Path == "" && len(c.Paths) == 0 {
+		return nil, fmt.Errorf("conversion %q: path or paths is required", c.Name)
 	}
 	if c.Name == "" {
 		c.Name = c.Path
-	}
-	cc := &cConv{Conversion: c}
-	var err error
-	if cc.path, err = regexp.Compile(c.Path); err != nil {
-		return nil, fmt.Errorf("conversion %q: path: %w", c.Name, err)
-	}
-	if c.Exclude != "" {
-		if cc.exclude, err = regexp.Compile(c.Exclude); err != nil {
-			return nil, fmt.Errorf("conversion %q: exclude: %w", c.Name, err)
+		if c.Name == "" {
+			b, _ := json.Marshal(c.Paths)
+			c.Name = string(b)
 		}
+	}
+	cc := &cConv{Conversion: c, schema: l.schema}
+	pats := append(Patterns{}, c.Paths...)
+	if c.Path != "" {
+		pats = append(Patterns{{Regex: c.Path}}, pats...)
+	}
+	var err error
+	if cc.paths, err = l.regexes(pats, nil); err != nil {
+		return nil, fmt.Errorf("conversion %q: paths: %w", c.Name, err)
+	}
+	if cc.exclude, err = l.regexes(c.Exclude, nil); err != nil {
+		return nil, fmt.Errorf("conversion %q: exclude: %w", c.Name, err)
 	}
 	if c.Value != "" {
 		if cc.value, err = regexp.Compile(c.Value); err != nil {
 			return nil, fmt.Errorf("conversion %q: value: %w", c.Name, err)
 		}
 	}
+	if len(c.YangType) > 0 {
+		if l.schema == nil || !l.schema.withTypes {
+			return nil, fmt.Errorf("conversion %q: yangType needs YANG models (schema.dirs)", c.Name)
+		}
+		cc.yangTypes = map[string]bool{}
+		for _, ty := range c.YangType {
+			if !yangBaseTypes[ty] {
+				return nil, fmt.Errorf("conversion %q: yangType %q is not a YANG base type (boolean, string, uint64, enumeration, ...)", c.Name, ty)
+			}
+			cc.yangTypes[ty] = true
+		}
+	}
 	if len(c.Steps) == 0 {
 		return nil, fmt.Errorf("conversion %q: steps is empty", c.Name)
 	}
-	for _, s := range c.Steps {
-		st, err := compileStep(s, maps, used)
-		if err != nil {
-			return nil, fmt.Errorf("conversion %q: %w", c.Name, err)
-		}
+	if cc.steps, err = l.steps(c.Steps, nil); err != nil {
+		return nil, fmt.Errorf("conversion %q: %w", c.Name, err)
+	}
+	for _, st := range cc.steps {
 		if c.Reverse && st.rev == nil {
 			return nil, fmt.Errorf("conversion %q: reverse: step %s can't be reversed (%s); reversible are map, prepend, append, scale and the to* casts", c.Name, st.op, st.revErr)
 		}
-		cc.steps = append(cc.steps, st)
 	}
 	if c.As != "" {
 		const ph = "{{.name}}"
@@ -536,8 +706,16 @@ func compileConversion(c Conversion, maps map[string]*cMap, used map[string]bool
 	return cc, nil
 }
 
-func (c *cConv) selectsPath(path string) bool {
-	return c.path.MatchString(path) && (c.exclude == nil || !c.exclude.MatchString(path))
+// selects reports whether the conversion applies to the leaf at at (paths,
+// exclude and yangType; not the value regex).
+func (c *cConv) selects(at pos) bool {
+	if !anyMatch(c.paths, at.path) || anyMatch(c.exclude, at.path) {
+		return false
+	}
+	if len(c.yangTypes) > 0 && !c.yangTypes[c.schema.leafType(at.module, at.names)] {
+		return false
+	}
+	return true
 }
 
 func (c *cConv) run(v any, e *env) (any, error) {
@@ -585,23 +763,39 @@ type extra struct {
 
 // convertLeaf applies the conversions to one leaf value. It returns the new
 // value, whether it changed, and converted copies to add next to the leaf.
+// A sensitive leaf is masked and gets no conversions or copies.
 func (t *cTarget) convertLeaf(e *env, v any) (any, bool, []extra) {
+	if t.sens.matches(e.path) {
+		out := t.sens.maskValue(v)
+		if out != v {
+			mMasked.WithLabelValues(t.Name).Inc()
+		}
+		return out, out != v, nil
+	}
 	changed := false
 	var extras []extra
 	for _, c := range t.convs {
-		if !c.selectsPath(e.path) || (c.value != nil && !c.value.MatchString(text(v))) {
+		if !c.selects(e.pos) || (c.value != nil && !c.value.MatchString(text(v))) {
 			continue
 		}
 		out, err := c.run(v, e)
 		if err != nil {
-			slog.Debug("Conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.path, "value", text(v), "error", err)
+			slog.Debug("Conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.show, "value", text(v), "error", err)
+			mConversions.WithLabelValues(t.Name, c.Name, "skipped").Inc()
 			continue
 		}
-		slog.Debug("Converted", "target", t.Name, "conversion", c.Name, "path", e.path, "from", text(v), "to", text(out))
+		mConversions.WithLabelValues(t.Name, c.Name, "applied").Inc()
 		if c.As != "" {
-			extras = append(extras, extra{c.siblingName(e.name), out})
+			name := c.siblingName(e.name)
+			if t.sens.matches(e.renamed(name).path) {
+				slog.Debug("Converted copy skipped: its path is sensitive", "target", t.Name, "conversion", c.Name, "path", e.show)
+				continue
+			}
+			slog.Debug("Converted", "target", t.Name, "conversion", c.Name, "path", e.show, "copy", name, "from", text(v), "to", text(out))
+			extras = append(extras, extra{name, out})
 			continue
 		}
+		slog.Debug("Converted", "target", t.Name, "conversion", c.Name, "path", e.show, "from", text(v), "to", text(out))
 		v, changed = out, true
 	}
 	return v, changed, extras
@@ -617,29 +811,29 @@ func (t *cTarget) reverseLeaf(e *env, v any) (any, string, bool) {
 			continue
 		}
 		orig, ok := c.originalName(e.name)
-		if !ok || !c.selectsPath(strings.TrimSuffix(e.path, e.name)+orig) {
+		if !ok || !c.selects(e.renamed(orig)) {
 			continue
 		}
 		out, err := c.runReverse(v, e)
 		if err != nil {
-			slog.Debug("Reverse conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.path, "value", text(v), "error", err)
+			slog.Debug("Reverse conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.show, "value", text(v), "error", err)
 			return v, e.name, false
 		}
-		slog.Debug("Converted back", "target", t.Name, "conversion", c.Name, "path", e.path, "leaf", orig, "from", text(v), "to", text(out))
+		slog.Debug("Converted back", "target", t.Name, "conversion", c.Name, "path", e.show, "leaf", orig, "from", text(v), "to", text(out))
 		return out, orig, true
 	}
 	changed := false
 	for i := len(t.convs) - 1; i >= 0; i-- {
 		c := t.convs[i]
-		if !c.Reverse || c.As != "" || !c.selectsPath(e.path) {
+		if !c.Reverse || c.As != "" || !c.selects(e.pos) {
 			continue
 		}
 		out, err := c.runReverse(v, e)
 		if err != nil {
-			slog.Debug("Reverse conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.path, "value", text(v), "error", err)
+			slog.Debug("Reverse conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.show, "value", text(v), "error", err)
 			continue
 		}
-		slog.Debug("Converted back", "target", t.Name, "conversion", c.Name, "path", e.path, "from", text(v), "to", text(out))
+		slog.Debug("Converted back", "target", t.Name, "conversion", c.Name, "path", e.show, "from", text(v), "to", text(out))
 		v, changed = out, true
 	}
 	return v, e.name, changed
@@ -655,13 +849,16 @@ func (t *cTarget) hasReverse() bool {
 }
 
 // pos is where a value sits: its path string (as rules and conversions
-// see it), the element names without prefixes, and the keys along it.
+// see it), the same with sensitive keys masked (for logs), the element
+// names without prefixes, and the keys along it (sensitive ones masked).
 type pos struct {
 	path   string
+	show   string
 	names  []string
 	keys   map[string]string
 	name   string
 	module string
+	sens   *cSens
 }
 
 func stripPrefix(s string) string {
@@ -678,12 +875,15 @@ func prefixOf(s string) string {
 	return ""
 }
 
-func posOf(prefix, p *gnmipb.Path) pos {
-	at := pos{path: pathString(prefix, p), keys: map[string]string{}, module: p.GetOrigin()}
+func posOf(prefix, p *gnmipb.Path, sens *cSens) pos {
+	at := pos{path: pathString(prefix, p), keys: map[string]string{}, module: p.GetOrigin(), sens: sens}
 	if at.module == "" {
 		at.module = prefix.GetOrigin()
 	}
-	elems := append(append([]*gnmipb.PathElem{}, prefix.GetElem()...), p.GetElem()...)
+	mpre, _ := sens.maskPath(nil, prefix)
+	mp, _ := sens.maskPath(prefix, p)
+	at.show = pathString(mpre, mp)
+	elems := append(append([]*gnmipb.PathElem{}, mpre.GetElem()...), mp.GetElem()...)
 	for i, e := range elems {
 		if i == 0 && at.module == "" {
 			at.module = strings.TrimSuffix(prefixOf(e.GetName()), ":")
@@ -700,7 +900,22 @@ func posOf(prefix, p *gnmipb.Path) pos {
 }
 
 func (at pos) child(name string) pos {
-	return pos{path: at.path + "/" + name, names: append(append([]string{}, at.names...), name), keys: at.keys, name: name, module: at.module}
+	c := at
+	c.path, c.show, c.name = at.path+"/"+name, at.show+"/"+name, name
+	c.names = append(append([]string{}, at.names...), name)
+	return c
+}
+
+// renamed is the position of a sibling leaf called name.
+func (at pos) renamed(name string) pos {
+	r := at
+	r.path = strings.TrimSuffix(at.path, at.name) + name
+	r.show = strings.TrimSuffix(at.show, at.name) + name
+	r.name = name
+	if n := len(at.names); n > 0 {
+		r.names = append(append([]string{}, at.names[:n-1]...), name)
+	}
+	return r
 }
 
 // entry is the position of one list entry, with its keys.
@@ -708,12 +923,9 @@ func (at pos) entry(item map[string]any, keyNames []string) pos {
 	if len(keyNames) == 0 {
 		return at
 	}
-	keys := map[string]string{}
-	for k, v := range at.keys {
-		keys[k] = v
-	}
 	sorted := append([]string{}, keyNames...)
 	sort.Strings(sorted)
+	vals := map[string]string{}
 	var b strings.Builder
 	for _, k := range sorted {
 		v, ok := item[k]
@@ -728,12 +940,28 @@ func (at pos) entry(item map[string]any, keyNames []string) pos {
 		if !ok || v == nil {
 			continue
 		}
-		keys[k] = text(v)
+		vals[k] = text(v)
 		b.WriteString("[" + k + "=" + text(v) + "]")
 	}
 	e := at
 	e.path += b.String()
-	e.keys = keys
+	e.keys = map[string]string{}
+	for k, v := range at.keys {
+		e.keys[k] = v
+	}
+	var sb strings.Builder
+	for _, k := range sorted {
+		v, ok := vals[k]
+		if !ok {
+			continue
+		}
+		if at.sens.matches(e.path + "/" + k) {
+			v = at.sens.mask
+		}
+		e.keys[k] = v
+		sb.WriteString("[" + k + "=" + v + "]")
+	}
+	e.show += sb.String()
 	return e
 }
 
@@ -745,7 +973,7 @@ type jwalk struct {
 }
 
 func (w *jwalk) env(at pos) *env {
-	return &env{t: w.t, path: at.path, name: at.name, keys: at.keys}
+	return &env{t: w.t, pos: at}
 }
 
 // value walks a JSON value at at. For a value that is a single leaf it
@@ -1008,44 +1236,58 @@ func (t *cTarget) convertValue(at pos, val *gnmipb.TypedValue, reverse bool) (*g
 	return anyToTyped(out, val), ex, name, true
 }
 
-// convertNotification applies the conversions to a reply or a Subscribe
-// update (client view).
+// convertNotification applies masking and conversions to a reply or a
+// Subscribe update (client view).
 func (t *cTarget) convertNotification(n *gnmipb.Notification) *gnmipb.Notification {
-	if n == nil || len(t.convs) == 0 {
+	if n == nil || (len(t.convs) == 0 && t.sens == nil) {
 		return n
 	}
+	prefix := n.GetPrefix()
+	mprefix, changed := t.sens.maskPath(nil, prefix)
+	seen := map[string]string{} // masked path -> original, to keep masked entries apart
 	var ups []*gnmipb.Update
-	changed := false
 	for _, u := range n.GetUpdate() {
-		val, extras, _, ch := t.convertValue(posOf(n.GetPrefix(), u.GetPath()), u.GetVal(), false)
-		if !ch {
+		val, extras, _, ch := t.convertValue(posOf(prefix, u.GetPath(), t.sens), u.GetVal(), false)
+		mpath, kch := t.sens.maskPath(prefix, u.GetPath())
+		if kch {
+			mpath = t.sens.dedupe(seen, mprefix, prefix, u.GetPath(), mpath)
+		}
+		if !ch && !kch {
 			ups = append(ups, u)
 			continue
 		}
 		changed = true
 		nu := proto.Clone(u).(*gnmipb.Update)
-		nu.Val = val
+		nu.Path = mpath
+		if ch {
+			nu.Val = val
+		}
 		ups = append(ups, nu)
 		for _, e := range extras {
-			if len(u.GetPath().GetElem()) == 0 {
-				slog.Debug("Converted copy skipped: the leaf is in the prefix", "target", t.Name, "path", pathString(n.GetPrefix(), u.GetPath()))
+			if len(mpath.GetElem()) == 0 {
+				slog.Debug("Converted copy skipped: the leaf is in the prefix", "target", t.Name, "path", pathString(mprefix, mpath))
 				continue
 			}
-			last := u.GetPath().GetElem()[len(u.GetPath().GetElem())-1].GetName()
-			ups = append(ups, &gnmipb.Update{Path: renameLast(u.GetPath(), prefixOf(last)+e.name), Val: e.val.(*gnmipb.TypedValue), Duplicates: u.GetDuplicates()})
+			last := mpath.GetElem()[len(mpath.GetElem())-1].GetName()
+			ups = append(ups, &gnmipb.Update{Path: renameLast(mpath, prefixOf(last)+e.name), Val: e.val.(*gnmipb.TypedValue), Duplicates: u.GetDuplicates()})
 		}
 	}
 	var dels []*gnmipb.Path
 	for _, d := range n.GetDelete() {
-		dels = append(dels, d)
+		md, kch := t.sens.maskPath(prefix, d)
+		if kch {
+			md = t.sens.dedupe(seen, mprefix, prefix, d, md)
+			changed = true
+		}
+		dels = append(dels, md)
 		if len(d.GetElem()) == 0 {
 			continue
 		}
-		at := posOf(n.GetPrefix(), d)
+		at := posOf(prefix, d, t.sens)
 		for _, c := range t.convs {
-			if c.As != "" && c.selectsPath(at.path) {
-				last := d.GetElem()[len(d.GetElem())-1].GetName()
-				dels = append(dels, renameLast(d, prefixOf(last)+c.siblingName(at.name)))
+			if c.As != "" && c.selects(at) && !t.sens.matches(at.path) {
+				last := md.GetElem()[len(md.GetElem())-1].GetName()
+				dels = append(dels, renameLast(md, prefixOf(last)+c.siblingName(at.name)))
 				changed = true
 			}
 		}
@@ -1054,7 +1296,7 @@ func (t *cTarget) convertNotification(n *gnmipb.Notification) *gnmipb.Notificati
 		return n
 	}
 	q := proto.Clone(n).(*gnmipb.Notification)
-	q.Update, q.Delete = ups, dels
+	q.Prefix, q.Update, q.Delete = mprefix, ups, dels
 	return q
 }
 
@@ -1063,7 +1305,7 @@ func (t *cTarget) reverseUpdate(prefix *gnmipb.Path, u *gnmipb.Update) *gnmipb.U
 	if u == nil || !t.hasReverse() {
 		return u
 	}
-	at := posOf(prefix, u.GetPath())
+	at := posOf(prefix, u.GetPath(), t.sens)
 	val, _, name, changed := t.convertValue(at, u.GetVal(), true)
 	if !changed {
 		return u
@@ -1082,12 +1324,12 @@ func (t *cTarget) reverseDelete(prefix, d *gnmipb.Path) *gnmipb.Path {
 	if !t.hasReverse() || len(d.GetElem()) == 0 {
 		return d
 	}
-	at := posOf(prefix, d)
+	at := posOf(prefix, d, t.sens)
 	for _, c := range t.convs {
 		if !c.Reverse {
 			continue
 		}
-		if orig, ok := c.originalName(at.name); ok && c.selectsPath(strings.TrimSuffix(at.path, at.name)+orig) {
+		if orig, ok := c.originalName(at.name); ok && c.selects(at.renamed(orig)) {
 			last := d.GetElem()[len(d.GetElem())-1].GetName()
 			return renameLast(d, prefixOf(last)+orig)
 		}
@@ -1109,7 +1351,7 @@ func (t *cTarget) siblingRequest(prefix, p *gnmipb.Path) (string, *gnmipb.Path, 
 			continue
 		}
 		op := renameLast(p, prefixOf(last)+orig)
-		if c.selectsPath(pathString(prefix, op)) {
+		if at := posOf(prefix, op, t.sens); c.selects(at) && !t.sens.matches(at.path) {
 			return name, op, true
 		}
 	}

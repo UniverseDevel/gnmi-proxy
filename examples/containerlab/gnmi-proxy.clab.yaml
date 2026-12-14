@@ -1,0 +1,27 @@
+# A gnmi-proxy node in front of two SR Linux nodes, both on one port, picked
+# by name. Build the image first (docker build -t gnmi-proxy .) or use
+# ghcr.io/universedevel/gnmi-proxy:<version>.
+#
+#   containerlab deploy -t gnmi-proxy.clab.yaml
+#   gnmic -a clab-proxy-lab-proxy:57400 --skip-verify -u admin -p <password> \
+#     --target srl1.lab.example.com get --path /system/name
+#   curl http://clab-proxy-lab-proxy:9090/metrics
+name: proxy-lab
+topology:
+  nodes:
+    srl1:
+      kind: nokia_srlinux
+      image: ghcr.io/nokia/srlinux:latest
+    srl2:
+      kind: nokia_srlinux
+      image: ghcr.io/nokia/srlinux:latest
+    proxy:
+      kind: linux
+      image: gnmi-proxy:latest
+      binds:
+        - proxy.yaml:/etc/gnmi-proxy/proxy.yaml:ro
+      ports:
+        - 57400:57400
+        - 9090:9090
+  links:
+    - endpoints: ["srl1:e1-1", "srl2:e1-1"]

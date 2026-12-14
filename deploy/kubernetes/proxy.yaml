@@ -1,0 +1,17 @@
+# gnmi-proxy config for deploy/kubernetes; edit and re-apply (kubectl apply -k)
+# and the running proxy reloads it. Replace the example addresses and names.
+# Clients pick a device by name on the one port 57400: as gNMI target
+# (gnmic --target r1.example.com), as the address they dial (DNS name pointing
+# at the Service) or as TLS server name.
+drainTimeout: 10s
+admin:
+  listen: ":9090"            # probes and /metrics; the config API is off (no TLS, no tokens)
+targets:
+  - name: r1
+    listen: ":57400"
+    upstream: "192.0.2.11:57400"
+    hosts: [r1.example.com]
+  - name: r2
+    listen: ":57400"
+    upstream: "192.0.2.12:57400"
+    hosts: [r2.example.com]

@@ -5,12 +5,14 @@
 package main
 
 import (
+	"bufio"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -20,7 +22,18 @@ func main() {
 	verbose := flag.Bool("v", false, "log every rule hit, conversion and forwarded request")
 	check := flag.Bool("check", false, "load and validate the config, then exit")
 	against := flag.String("against", "", "with -check: also list what changes compared to this (running) config file")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	adminWrite := flag.Bool("admin-write", false, "allow config pushes through the admin API (callers also need the write scope)")
+	hashTok := flag.Bool("hash-token", false, "read a token from stdin and print the line part for admin.tokenFile, then exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("gnmi-proxy", version)
+		return
+	}
+	if *hashTok {
+		os.Exit(runHashToken())
+	}
 
 	level := slog.LevelInfo
 	if *verbose {
@@ -42,10 +55,23 @@ func main() {
 		slog.Error("Could not set up TLS", "error", err)
 		os.Exit(1)
 	}
+	registerMetrics(m)
 	if err := m.reconcile(s.current(), true); err != nil {
 		os.Exit(1)
 	}
-	s.apply = func(_, c *compiled) { _ = m.reconcile(c, false) }
+	a := &adminServer{store: s, mgr: m, write: *adminWrite}
+	a.reconcile(s.current())
+	s.keepHistory = *adminWrite
+	if *adminWrite && s.current().admin.authConfigured() {
+		if err := s.saveHistory(s.current()); err != nil {
+			slog.Warn("Config history not saved", "error", err)
+		}
+	}
+	s.apply = func(_, c *compiled) {
+		_ = m.reconcile(c, false)
+		a.reconcile(c)
+	}
+	slog.Info("Started", "version", version, "config", *cfgPath)
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -56,6 +82,23 @@ func main() {
 	sig := <-term
 	slog.Info("Shutting down", "signal", sig.String(), "drain", s.current().drain)
 	m.shutdown(s.current().drain)
+}
+
+// runHashToken prints "sha256:<hex>" for a token read from stdin, so the
+// token itself never shows up in the shell history or the process list.
+func runHashToken() int {
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	tok := strings.TrimRight(line, "\r\n")
+	if tok == "" {
+		fmt.Fprintln(os.Stderr, "error: no token on stdin", err)
+		return 1
+	}
+	if len(tok) < 16 {
+		fmt.Fprintln(os.Stderr, "error: use a token of 16 characters or more (e.g. openssl rand -hex 32)")
+		return 1
+	}
+	fmt.Println(hashToken(tok))
+	return 0
 }
 
 // runCheck validates a config file and prints a summary (and, with against,

@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnmi-proxy
+  labels: {app.kubernetes.io/name: gnmi-proxy}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: gnmi-proxy}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: gnmi-proxy}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+    spec:
+      # longer than drainTimeout in proxy.yaml, so open calls can finish
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: gnmi-proxy
+          image: gnmi-proxy
+          args: ["-config", "/etc/gnmi-proxy/proxy.yaml"]
+          ports:
+            - {name: gnmi, containerPort: 57400}
+            - {name: admin, containerPort: 9090}
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+          readinessProbe:
+            httpGet: {path: /readyz, port: admin}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            # mount the directory, not a subPath: subPath mounts never update
+            - {name: config, mountPath: /etc/gnmi-proxy, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: gnmi-proxy-config}

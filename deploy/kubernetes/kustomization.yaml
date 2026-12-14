@@ -1,0 +1,19 @@
+# kubectl apply -k deploy/kubernetes   (or use it as a base in your overlay)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: gnmi-proxy
+resources:
+  - namespace.yaml
+  - deployment.yaml
+  - service.yaml
+images:
+  - name: gnmi-proxy
+    newName: ghcr.io/universedevel/gnmi-proxy
+    newTag: latest
+configMapGenerator:
+  - name: gnmi-proxy-config
+    files: [proxy.yaml]
+    options:
+      # a fixed name keeps the same ConfigMap mounted, so an edit reaches
+      # the running pod (within about a minute) and is reloaded live
+      disableNameSuffixHash: true

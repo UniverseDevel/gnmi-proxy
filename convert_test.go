@@ -38,13 +38,13 @@ func target(t *testing.T, convs string, listKeys map[string][]string) *cTarget {
 	if err := yaml.UnmarshalStrict([]byte(convs), &cs); err != nil {
 		t.Fatal(err)
 	}
-	s, err := loadSchema(SchemaConfig{ListKeys: listKeys}, ".", nil)
+	s, err := loadSchema(SchemaConfig{ListKeys: listKeys}, ".", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ct := &cTarget{Target: Target{Name: "r1", Vars: map[string]string{"site": "lab"}}, schema: s}
 	for _, c := range cs {
-		cc, err := compileConversion(c, maps, map[string]bool{})
+		cc, err := compileConversion(c, &lib{maps: maps, used: map[string]bool{}, schema: s})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +87,7 @@ func TestSteps(t *testing.T) {
 		{`[trim, upper, {map: oper}]`, " up ", json.Number("1")},
 	} {
 		ct := target(t, `[{path: "leaf$", steps: `+tc.steps+`}]`, nil)
-		got, _, _ := ct.convertLeaf(&env{t: ct, path: "/x/leaf", name: "leaf", keys: map[string]string{"name": "Eth1"}}, tc.in)
+		got, _, _ := ct.convertLeaf(&env{t: ct, pos: pos{path: "/x/leaf", show: "/x/leaf", name: "leaf", keys: map[string]string{"name": "Eth1"}}}, tc.in)
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s on %#v: got %#v, want %#v", tc.steps, tc.in, got, tc.want)
 		}
@@ -106,14 +106,14 @@ func TestLeafSelection(t *testing.T) {
 		{"/interface[name=Eth1]/oper-status", "up", "up"},  // value regex
 		{"/interface[name=Eth1]/admin-status", "UP", "UP"}, // path
 	} {
-		got, _, _ := ct.convertLeaf(&env{t: ct, path: tc.path, name: "oper-status"}, tc.in)
+		got, _, _ := ct.convertLeaf(&env{t: ct, pos: pos{path: tc.path, show: tc.path, name: "oper-status"}}, tc.in)
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s %v: got %#v, want %#v", tc.path, tc.in, got, tc.want)
 		}
 	}
 	// a failing step keeps the value
 	ct = target(t, `[{path: "x$", steps: [toInt]}]`, nil)
-	if got, changed, _ := ct.convertLeaf(&env{t: ct, path: "/x"}, "abc"); got != "abc" || changed {
+	if got, changed, _ := ct.convertLeaf(&env{t: ct, pos: pos{path: "/x", show: "/x"}}, "abc"); got != "abc" || changed {
 		t.Errorf("failed cast: got %#v changed=%v, want the value kept", got, changed)
 	}
 }
@@ -232,7 +232,7 @@ func TestConversionErrors(t *testing.T) {
 		if err := yaml.UnmarshalStrict([]byte(c), &cv); err != nil {
 			continue // rejected while decoding: fine too
 		}
-		if _, err := compileConversion(cv, maps, map[string]bool{}); err == nil {
+		if _, err := compileConversion(cv, &lib{maps: maps, used: map[string]bool{}, schema: &schema{}}); err == nil {
 			t.Errorf("%s: compiled, want an error", name)
 		}
 	}
@@ -302,7 +302,7 @@ func TestSchemaFromYANG(t *testing.T) {
 		t.Fatal(err)
 	}
 	sc := SchemaConfig{Dirs: []string{dir}}
-	s, err := loadSchema(sc, ".", nil)
+	s, err := loadSchema(sc, ".", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,13 +319,13 @@ func TestSchemaFromYANG(t *testing.T) {
 			t.Errorf("%s %s: got %v, want %v", tc.module, tc.names, got, tc.want)
 		}
 	}
-	if again, _ := loadSchema(sc, ".", s); again != s {
+	if again, _ := loadSchema(sc, ".", s, false); again != s {
 		t.Errorf("unchanged models were loaded again")
 	}
 	if err := os.WriteFile(file, []byte(strings.Replace(mod, `key "index"`, `key "idx"; leaf idx { type uint32; }`, 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s2, err := loadSchema(sc, ".", s)
+	s2, err := loadSchema(sc, ".", s, false)
 	if err != nil {
 		t.Fatal(err)
 	}

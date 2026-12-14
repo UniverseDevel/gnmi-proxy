@@ -28,13 +28,11 @@ func proxyClient(t *testing.T, addr string) gnmipb.GNMIClient {
 
 func addrOf(t *testing.T, m *manager, name string) string {
 	t.Helper()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	l, ok := m.running[name]
+	a, ok := m.addrOf(name)
 	if !ok {
 		t.Fatalf("target %s not running", name)
 	}
-	return l.addr.String()
+	return a
 }
 
 func get(cl gnmipb.GNMIClient) error {
@@ -111,7 +109,7 @@ func TestLiveReload(t *testing.T) {
 
 	// 1: a's upstream moves to device C, target c is added
 	write("targets:\n" + target("a", "127.0.0.1:0", upC) + target("b", "127.0.0.1:0", upB) + target("c", "127.0.0.1:0", upA))
-	if !s.reload(true) {
+	if !s.reload(true, "test") {
 		t.Fatal("reload 1 not applied")
 	}
 	before := devC.gets.Load()
@@ -130,7 +128,7 @@ func TestLiveReload(t *testing.T) {
 
 	// 2: a removed, c moves to another listen address
 	write("targets:\n" + target("b", "127.0.0.1:0", upB) + target("c", "localhost:0", upA))
-	if !s.reload(true) {
+	if !s.reload(true, "test") {
 		t.Fatal("reload 2 not applied")
 	}
 	if err := get(proxyClient(t, addrOf(t, m, "c"))); err != nil {
@@ -146,7 +144,7 @@ func TestLiveReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	cur := s.current()
-	if s.reload(true) || s.current() != cur {
+	if s.reload(true, "test") || s.current() != cur {
 		t.Errorf("broken config was applied")
 	}
 
