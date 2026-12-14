@@ -266,9 +266,14 @@ func pushRefusals(cur, next *compiled) []string {
 	a := cur.admin
 	for _, t := range next.cfg.Targets {
 		old, ok := cur.targets[t.Name]
-		if !ok || old.Upstream != t.Upstream || old.UpstreamTLS != t.UpstreamTLS {
+		if !ok || old.Upstream != t.Upstream || old.UpstreamTLS != t.UpstreamTLS || !jsonEqual(old.Dial, t.Dial) {
 			if !a.upstreamAllowed(t.Upstream) {
 				out = append(out, fmt.Sprintf("target %s: upstream %s is not in admin.allowedUpstreams", t.Name, t.Upstream))
+			}
+		}
+		for _, f := range []string{dialField(t, "ca"), dialField(t, "cert"), dialField(t, "key")} {
+			if f != "" && !insideDir(f) {
+				out = append(out, fmt.Sprintf("target %s: dial file %q must be inside the config directory", t.Name, f))
 			}
 		}
 		if !ok || old.Listen != t.Listen {
@@ -278,10 +283,28 @@ func pushRefusals(cur, next *compiled) []string {
 		}
 	}
 	for _, d := range next.cfg.Schema.Dirs {
-		clean := filepath.Clean(d)
-		if filepath.IsAbs(d) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || strings.HasPrefix(clean, "../") {
+		if !insideDir(d) {
 			out = append(out, fmt.Sprintf("schema dir %q must be inside the config directory", d))
 		}
 	}
 	return out
+}
+
+// insideDir reports whether a relative path stays in the config directory.
+func insideDir(p string) bool {
+	clean := filepath.ToSlash(filepath.Clean(p))
+	return !filepath.IsAbs(p) && !strings.HasPrefix(p, "/") && clean != ".." && !strings.HasPrefix(clean, "../")
+}
+
+func dialField(t Target, f string) string {
+	if t.Dial == nil {
+		return ""
+	}
+	switch f {
+	case "ca":
+		return t.Dial.CA
+	case "cert":
+		return t.Dial.Cert
+	}
+	return t.Dial.Key
 }

@@ -36,6 +36,12 @@ var (
 	mStreams = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "gnmi_proxy_subscribe_streams", Help: "Open Subscribe streams by target.",
 	}, []string{"target"})
+	mJumpUp = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "gnmi_proxy_jump_up", Help: "1 if the last dial through the jump worked (SSH: while connected), else 0.",
+	}, []string{"jump"})
+	mJumpDials = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gnmi_proxy_jump_dials_total", Help: "Connections opened through a jump, by result (ok, failed).",
+	}, []string{"jump", "result"})
 	mRouted = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "gnmi_proxy_routed_total", Help: "Calls on shared listeners by target and the name source used (target, authority, sni, default).",
 	}, []string{"target", "source"})
@@ -75,6 +81,6 @@ func stateNumber(s connectivity.State) int {
 func registerMetrics(m *manager) {
 	build := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "gnmi_proxy_build_info", Help: "Version of gnmi-proxy."}, []string{"version"})
 	build.WithLabelValues(version).Set(1)
-	registry.MustRegister(mRPCs, mRuleHits, mConversions, mMasked, mReloads, mGeneration, mLoaded, mStreams, mRouted, build,
+	registry.MustRegister(mRPCs, mRuleHits, mConversions, mMasked, mReloads, mGeneration, mLoaded, mStreams, mRouted, mJumpUp, mJumpDials, build,
 		upstreamCollector{m}, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 }

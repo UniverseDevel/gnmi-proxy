@@ -28,6 +28,7 @@ type fakeDevice struct {
 	lastGet  *gnmipb.GetRequest
 	lastSet  *gnmipb.SetRequest
 	lastUser string
+	lastMD   metadata.MD
 	gets     atomic.Int64
 }
 
@@ -39,6 +40,7 @@ func (f *fakeDevice) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.G
 	defer f.mu.Unlock()
 	f.lastGet = req
 	md, _ := metadata.FromIncomingContext(ctx)
+	f.lastMD = md
 	if u := md.Get("username"); len(u) > 0 {
 		f.lastUser = u[0]
 	}

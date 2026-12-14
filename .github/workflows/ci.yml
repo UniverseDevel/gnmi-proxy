@@ -19,7 +19,8 @@ jobs:
         run: |
           go build -o bin/ .
           for f in $(find examples -name '*.yaml' ! -name '*.clab.yaml') deploy/kubernetes/proxy.yaml; do
-            bin/gnmi-proxy -check -config "$f"
+            j="$(dirname "$f")/jumps.yml"
+            if [ -f "$j" ]; then bin/gnmi-proxy -check -config "$f" -jumps "$j"; else bin/gnmi-proxy -check -config "$f"; fi
           done
       - name: kustomize renders
         if: runner.os == 'Linux'

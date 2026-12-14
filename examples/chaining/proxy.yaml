@@ -1,0 +1,24 @@
+# Front proxy: one port for everything. Local devices go direct; remote sites
+# through a jump to the gnmi-proxy there, which picks the device by the name
+# sent in dial.name. Run with the jumps file:
+#   gnmi-proxy -config proxy.yaml -jumps jumps.yml
+targets:
+  # local device, direct
+  - {name: r1, listen: ":57400", upstream: "192.0.2.11:9339", hosts: [r1.example.com]}
+  # site B: through the SSH bastion to its proxy
+  - name: b1
+    listen: ":57400"
+    hosts: [b1.example.com]
+    upstream: "proxy.site-b.example.com:57400"
+    dial: {via: site-b, name: b1.site-b.example.com}
+  - name: b2
+    listen: ":57400"
+    hosts: [b2.example.com]
+    upstream: "proxy.site-b.example.com:57400"
+    dial: {via: site-b, name: b2.site-b.example.com}
+  # site C: through a SOCKS5 proxy to its proxy
+  - name: c1
+    listen: ":57400"
+    hosts: [c1.example.com]
+    upstream: "proxy.site-c.example.com:57400"
+    dial: {via: site-c, name: '{{.name}}.site-c.example.com'}

@@ -41,7 +41,7 @@ func newStore(path string) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &store{path: path, cur: c, stamp: fileStamp(path, c.cfg), gen: 1, loadedAt: time.Now()}
+	s := &store{path: path, cur: c, stamp: fileStamp(path, c), gen: 1, loadedAt: time.Now()}
 	mGeneration.Set(1)
 	mLoaded.Set(float64(s.loadedAt.Unix()))
 	return s, nil
@@ -65,16 +65,24 @@ func (s *store) status() (int, time.Time, string) {
 }
 
 // fileStamp sums up the modification times and sizes of the config file and
-// the files it names whose change should reload it.
-func fileStamp(path string, cfg *Config) string {
+// the files it (and the jumps file) names whose change should reload it.
+func fileStamp(path string, c *compiled) string {
 	files := []string{path}
-	if cfg != nil {
+	if c != nil && c.cfg != nil {
+		cfg := c.cfg
 		dir := filepath.Dir(path)
 		files = append(files, rel(dir, cfg.TLS.Cert), rel(dir, cfg.TLS.Key),
 			rel(dir, cfg.Admin.TLS.Cert), rel(dir, cfg.Admin.TLS.Key), rel(dir, cfg.Admin.ClientCA), rel(dir, cfg.Admin.TokenFile))
 		for _, hc := range cfg.TLS.Certs {
 			files = append(files, rel(dir, hc.Cert), rel(dir, hc.Key))
 		}
+		for _, t := range cfg.Targets {
+			files = append(files, dialFiles(dir, t)...)
+		}
+		files = append(files, c.jumpFiles...)
+	}
+	if jumpsFile != "" {
+		files = append(files, jumpsFile)
 	}
 	var st string
 	for _, f := range files {
@@ -96,7 +104,7 @@ func (s *store) reload(force bool, source string) bool {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	old := s.current()
-	stamp := fileStamp(s.path, old.cfg)
+	stamp := fileStamp(s.path, old)
 	if !force && stamp == s.stamp {
 		return false
 	}
@@ -127,10 +135,19 @@ func (s *store) push(raw []byte, c *compiled, source string) ([]string, error) {
 
 // swap makes c the running config; applyMu is held.
 func (s *store) swap(old, c *compiled, source string) []string {
-	s.stamp = fileStamp(s.path, c.cfg) // the new config may name other files
+	s.stamp = fileStamp(s.path, c) // the new config may name other files
 	s.mu.Lock()
 	s.cur = c
 	s.mu.Unlock()
+	// jumps that were replaced or removed: closed after the drain
+	for name, j := range old.jumps {
+		if c.jumps[name] != j {
+			go func() {
+				time.Sleep(c.drain)
+				j.close()
+			}()
+		}
+	}
 	s.gen++
 	s.loadedAt = time.Now()
 	s.lastErr = ""
@@ -140,6 +157,9 @@ func (s *store) swap(old, c *compiled, source string) []string {
 	changes := diffConfigs(old.cfg, c.cfg)
 	if old.schema != c.schema {
 		changes = append(changes, "schema reloaded: "+c.schema.summary())
+	}
+	if jumpsDiffer(old.jumps, c.jumps) {
+		changes = append(changes, "jumps changed")
 	}
 	if len(changes) == 0 {
 		changes = []string{"no changes"}
@@ -290,6 +310,9 @@ func diffConfigs(a, b *Config) []string {
 		if !reflect.DeepEqual(o.Hosts, n.Hosts) || o.KeepTarget != n.KeepTarget {
 			fields = append(fields, "hosts")
 		}
+		if !jsonEqual(o.Dial, n.Dial) {
+			fields = append(fields, "dial")
+		}
 		if len(fields) > 0 {
 			out = append(out, fmt.Sprintf("target %s changed: %v", name, fields))
 		}
@@ -329,6 +352,18 @@ func jsonEqual(a, b any) bool {
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)
 	return string(x) == string(y)
+}
+
+func jumpsDiffer(a, b map[string]*jump) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	for k, j := range a {
+		if b[k] != j {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedKeys[V any](m map[string]V) []string {

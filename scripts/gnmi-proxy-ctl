@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# gnmi-proxy-ctl: call the gnmi-proxy admin API over its Unix socket.
+#   gnmi-proxy-ctl status | config | history | reload | confirm
+#   gnmi-proxy-ctl check FILE|-           validate a config, list the changes
+#   gnmi-proxy-ctl push FILE|- [DURATION] replace the config (written to the file);
+#                                         with DURATION (e.g. 2m) it reverts unless confirmed
+#   gnmi-proxy-ctl rollback GENERATION    push a config from the history
+# From another machine: ssh host gnmi-proxy/gnmi-proxy-ctl push - < new.yaml
+# SOCKET and TOKEN_FILE default to ~/gnmi-proxy/admin.sock and admin.token.
+# The token goes to curl on stdin, never on the command line.
+set -euo pipefail
+SOCKET=${SOCKET:-$HOME/gnmi-proxy/admin.sock}
+TOKEN_FILE=${TOKEN_FILE:-$HOME/gnmi-proxy/admin.token}
+[ -S "$SOCKET" ] || { echo "no admin socket at $SOCKET (admin.socket in the config?)" >&2; exit 1; }
+[ -r "$TOKEN_FILE" ] || { echo "no token file $TOKEN_FILE" >&2; exit 1; }
+
+api() { # api METHOD PATH [curl args...]
+  local method=$1 path=$2; shift 2
+  printf 'Authorization: Bearer %s\n' "$(tr -d '\r\n' < "$TOKEN_FILE")" |
+    curl -sS --unix-socket "$SOCKET" -H @- -X "$method" "$@" "http://gnmi-proxy$path"
+  echo
+}
+body() { # body FILE|-: sets f to a file with the content (stdin copied to a temp file)
+  if [ "$1" = - ]; then f=$(mktemp); trap 'rm -f "$f"' EXIT; cat > "$f"; else f=$1; fi
+}
+
+cmd=${1:-status}; shift || true
+case "$cmd" in
+status)  api GET /status ;;
+config)  api GET /config ;;
+history) api GET /config/history ;;
+reload)  api POST /reload ;;
+confirm) api POST /config/confirm ;;
+check)   body "${1:?check FILE|-}"; api POST /config/check --data-binary "@$f" ;;
+push)
+  body "${1:?push FILE|- [DURATION]}"
+  etag=$(api GET /config -o /dev/null -D - | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p')
+  [ -n "$etag" ] || { echo "could not read the current config's ETag" >&2; exit 1; }
+  q=""; [ -n "${2:-}" ] && q="?confirm=$2"
+  api PUT "/config$q" -H "If-Match: $etag" --data-binary "@$f" ;;
+rollback) api POST "/config/rollback?to=${1:?rollback GENERATION}" ;;
+*) sed -n '2,10p' "$0" >&2; exit 2 ;;
+esac

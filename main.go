@@ -25,6 +25,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	adminWrite := flag.Bool("admin-write", false, "allow config pushes through the admin API (callers also need the write scope)")
 	hashTok := flag.Bool("hash-token", false, "read a token from stdin and print the line part for admin.tokenFile, then exit")
+	flag.StringVar(&jumpsFile, "jumps", "", "jumps file (SSH, SOCKS5, HTTP CONNECT) for dial.via; never readable or writable through the admin API")
 	flag.Parse()
 
 	if *showVersion {

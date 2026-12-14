@@ -87,6 +87,8 @@ type Target struct {
 	// KeepTarget forwards a gNMI target that was used for routing; by
 	// default it is removed before the request goes to the device.
 	KeepTarget bool `json:"keepTarget"`
+	// Dial: the name sent upstream, TLS checking and a jump (see chain.go).
+	Dial *Dial `json:"dial"`
 }
 
 // Profile is a set of rewrites, rules and conversions shared by targets.
@@ -156,6 +158,9 @@ type compiled struct {
 	schema  *schema
 	maps    map[string]*cMap
 	targets map[string]*cTarget
+	// jumps from the -jumps file, and the files they read (watched)
+	jumps     map[string]*jump
+	jumpFiles []string
 }
 
 type hostCert struct {
@@ -170,6 +175,7 @@ type cTarget struct {
 	convs              []*cConv
 	sens               *cSens
 	schema             *schema
+	dial               cDial
 }
 
 type cRule struct {
@@ -293,6 +299,14 @@ func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
 	}
 	c.admin = admin
 
+	var prevJumps map[string]*jump
+	if prev != nil {
+		prevJumps = prev.jumps
+	}
+	if c.jumps, c.jumpFiles, err = loadJumps(prevJumps); err != nil {
+		return nil, err
+	}
+
 	var prevSchema *schema
 	if prev != nil {
 		prevSchema = prev.schema
@@ -337,11 +351,14 @@ func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
 			return nil, fmt.Errorf("target %q: defined twice", t.Name)
 		}
 		switch t.UpstreamTLS {
-		case "", "skip-verify", "insecure":
+		case "", "skip-verify", "insecure", "verify":
 		default:
-			return nil, fmt.Errorf("target %q: upstreamTLS must be skip-verify or insecure", t.Name)
+			return nil, fmt.Errorf("target %q: upstreamTLS must be skip-verify, insecure or verify", t.Name)
 		}
 		ct := &cTarget{Target: t, schema: s}
+		if ct.dial, err = compileDial(t, dir, c.jumps); err != nil {
+			return nil, fmt.Errorf("target %q: %w", t.Name, err)
+		}
 		if t.Profile != "" {
 			p, ok := cfg.Profiles[t.Profile]
 			if !ok {

@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +25,7 @@ type proxy struct {
 	name  string
 	store *store
 	up    atomic.Pointer[upstream]
+	hopID string // this target's id in the loop guard
 
 	mu   sync.Mutex
 	last *cTarget // used if the target disappears from a reloaded config
@@ -39,14 +40,26 @@ type upstream struct {
 	cli  gnmipb.GNMIClient
 }
 
-func upstreamKey(t *cTarget) string { return t.Upstream + "|" + t.UpstreamTLS }
+func upstreamKey(t *cTarget) string { return t.Upstream + "|" + t.dial.key }
 
 func dial(t *cTarget) (*upstream, error) {
-	creds := credentials.NewTLS(&tls.Config{InsecureSkipVerify: true}) //nolint:gosec // lab devices with self-signed certs
-	if t.UpstreamTLS == "insecure" {
-		creds = insecure.NewCredentials()
+	creds := insecure.NewCredentials()
+	if t.dial.tls != nil {
+		creds = credentials.NewTLS(t.dial.tls.Clone())
 	}
-	conn, err := grpc.NewClient(t.Upstream, grpc.WithTransportCredentials(creds))
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	if t.dial.authority != "" {
+		opts = append(opts, grpc.WithAuthority(t.dial.authority))
+	}
+	addr := t.Upstream
+	if j := t.dial.via; j != nil {
+		// the jump resolves the name on its side
+		addr = "passthrough:///" + t.Upstream
+		opts = append(opts, grpc.WithContextDialer(func(ctx context.Context, a string) (net.Conn, error) {
+			return j.DialContext(ctx, "tcp", a)
+		}))
+	}
+	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +71,7 @@ func newProxy(name string, s *store, t *cTarget) (*proxy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &proxy{name: name, store: s, last: t}
+	p := &proxy{name: name, store: s, last: t, hopID: newHopID()}
 	p.up.Store(u)
 	return p, nil
 }
@@ -100,17 +113,23 @@ func (p *proxy) target() *cTarget {
 	return p.last
 }
 
-// outCtx forwards the caller's metadata (username, password) to the device.
-func outCtx(ctx context.Context) context.Context {
+// outCtx forwards the caller's metadata (username, password) to the device
+// and adds this proxy to the hops (refusing loops).
+func outCtx(ctx context.Context, hopID string) (context.Context, error) {
 	in, _ := metadata.FromIncomingContext(ctx)
+	via, err := hopsOut(in, hopID)
+	if err != nil {
+		return nil, err
+	}
 	out := metadata.MD{}
 	for k, v := range in {
-		if strings.HasPrefix(k, ":") || strings.HasPrefix(k, "grpc-") || k == "content-type" || k == "user-agent" {
+		if strings.HasPrefix(k, ":") || strings.HasPrefix(k, "grpc-") || k == "content-type" || k == "user-agent" || k == viaKey {
 			continue
 		}
 		out[k] = v
 	}
-	return metadata.NewOutgoingContext(ctx, out)
+	out.Set(viaKey, via)
+	return metadata.NewOutgoingContext(ctx, out), nil
 }
 
 // count records a finished call in the metrics.
@@ -120,7 +139,11 @@ func (p *proxy) count(method string, err error) {
 
 func (p *proxy) Capabilities(ctx context.Context, req *gnmipb.CapabilityRequest) (res *gnmipb.CapabilityResponse, err error) {
 	defer func() { p.count("Capabilities", err) }()
-	return p.client().Capabilities(outCtx(ctx), req)
+	octx, err := outCtx(ctx, p.hopID)
+	if err != nil {
+		return nil, err
+	}
+	return p.client().Capabilities(octx, req)
 }
 
 // errorRule returns the status of the first error rule matching one of the
@@ -193,7 +216,7 @@ func (p *proxy) Get(ctx context.Context, req *gnmipb.GetRequest) (res *gnmipb.Ge
 	}
 
 	up := &gnmipb.GetRequest{
-		Prefix:    t.toDevice.path(req.GetPrefix()),
+		Prefix:    withTarget(t.toDevice.path(req.GetPrefix()), t.dial.target),
 		Type:      req.GetType(),
 		Encoding:  req.GetEncoding(),
 		UseModels: req.GetUseModels(),
@@ -202,10 +225,17 @@ func (p *proxy) Get(ctx context.Context, req *gnmipb.GetRequest) (res *gnmipb.Ge
 	for _, i := range fwd {
 		up.Path = append(up.Path, t.toDevice.path(ask[i]))
 	}
-	res, err = p.client().Get(outCtx(ctx), up)
+	octx, err := outCtx(ctx, p.hopID)
+	if err != nil {
+		return nil, err
+	}
+	res, err = p.client().Get(octx, up)
 	if err != nil {
 		slog.Debug("Device returned an error", "target", t.Name, "paths", shown, "error", err)
 		return nil, err
+	}
+	for _, n := range res.GetNotification() {
+		restoreTarget(n.GetPrefix(), t.dial.target, req.GetPrefix().GetTarget())
 	}
 	if len(res.GetNotification()) != len(fwd) {
 		if len(fwd) == len(paths) {
@@ -266,7 +296,7 @@ func (p *proxy) Set(ctx context.Context, req *gnmipb.SetRequest) (res *gnmipb.Se
 	if err := errorRule(t, "set", paths, shown); err != nil {
 		return nil, err
 	}
-	up := &gnmipb.SetRequest{Prefix: t.toDevice.path(pre), Extension: req.GetExtension()}
+	up := &gnmipb.SetRequest{Prefix: withTarget(t.toDevice.path(pre), t.dial.target), Extension: req.GetExtension()}
 	for _, d := range req.GetDelete() {
 		if err := t.sens.checkKeys(pre, d); err != nil {
 			return nil, err
@@ -301,10 +331,15 @@ func (p *proxy) Set(ctx context.Context, req *gnmipb.SetRequest) (res *gnmipb.Se
 		return &gnmipb.SetResponse{Prefix: pre, Timestamp: time.Now().UnixNano()}, nil
 	}
 	slog.Debug("Forwarding Set", "target", t.Name, "paths", shown)
-	res, err = p.client().Set(outCtx(ctx), up)
+	octx, err := outCtx(ctx, p.hopID)
 	if err != nil {
 		return nil, err
 	}
+	res, err = p.client().Set(octx, up)
+	if err != nil {
+		return nil, err
+	}
+	restoreTarget(res.GetPrefix(), t.dial.target, pre.GetTarget())
 	res.Prefix = t.toClient.path(res.GetPrefix())
 	for _, r := range res.GetResponse() {
 		r.Path = t.toClient.path(r.GetPath())
@@ -324,7 +359,11 @@ func (p *proxy) subscribe(stream gnmipb.GNMI_SubscribeServer, first *gnmipb.Subs
 	defer mStreams.WithLabelValues(p.name).Dec()
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
-	up, err := p.client().Subscribe(outCtx(ctx))
+	octx, err := outCtx(ctx, p.hopID)
+	if err != nil {
+		return err
+	}
+	up, err := p.client().Subscribe(octx)
 	if err != nil {
 		return err
 	}
@@ -332,6 +371,7 @@ func (p *proxy) subscribe(stream gnmipb.GNMI_SubscribeServer, first *gnmipb.Subs
 	// own updates are not sent to the client
 	var mu sync.Mutex
 	hide := map[string]bool{}
+	clientTarget := "" // the gNMI target the client subscribed with
 
 	errc := make(chan error, 2)
 	go func() {
@@ -365,6 +405,10 @@ func (p *proxy) subscribe(stream gnmipb.GNMI_SubscribeServer, first *gnmipb.Subs
 						s.Path = orig
 					}
 				}
+				mu.Lock()
+				clientTarget = l.GetPrefix().GetTarget()
+				mu.Unlock()
+				l.Prefix = withTarget(l.GetPrefix(), t.dial.target)
 				if len(t.toDevice) > 0 {
 					l.Prefix = t.toDevice.path(l.GetPrefix())
 					for _, s := range l.GetSubscription() {
@@ -387,6 +431,9 @@ func (p *proxy) subscribe(stream gnmipb.GNMI_SubscribeServer, first *gnmipb.Subs
 			}
 			if n := res.GetUpdate(); n != nil {
 				t := p.target()
+				mu.Lock()
+				restoreTarget(n.GetPrefix(), t.dial.target, clientTarget)
+				mu.Unlock()
 				n = t.convertNotification(t.toClient.notification(n))
 				mu.Lock()
 				if len(hide) > 0 {

@@ -534,10 +534,21 @@ func TestExamples(t *testing.T) {
 		t.Fatalf("found only %v", files)
 	}
 	for _, f := range files {
+		// an example with a jumps.yml next to it runs with -jumps
+		jumpsFile = ""
+		if j := filepath.Join(filepath.Dir(f), "jumps.yml"); fileExists(j) {
+			jumpsFile = j
+		}
 		if _, err := load(f, nil); err != nil {
 			t.Errorf("%s: %v", f, err)
 		}
 	}
+	jumpsFile = ""
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }
 
 func TestYangTypeFilter(t *testing.T) {

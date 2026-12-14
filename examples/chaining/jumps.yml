@@ -1,0 +1,8 @@
+# Jumps for proxy.yaml (start flag -jumps). The config API never reads or
+# writes this file. Relative paths are relative to this file.
+jumps:
+  # an SSH bastion in front of site B; with a key file instead of the agent:
+  #   key: keys/id_ed25519   (no passphrase), knownHosts: keys/known_hosts
+  # site-b: {ssh: {address: bastion.site-b.example.com, user: gnmi, agent: true}}
+  site-b: {socks5: {address: "198.51.100.10:1080"}}   # replace with the ssh line above
+  site-c: {socks5: {address: "198.51.100.20:1080"}}
