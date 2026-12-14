@@ -12,7 +12,7 @@ directory of the config file.
 tls: {...}                # the certificate(s) the proxy serves
 drainTimeout: 10s         # how long removed or changed listeners and upstreams keep open calls
 schema: {...}             # YANG models, for list keys and leaf types inside JSON
-admin: {...}              # health, metrics, config API
+admin: {...}              # health, metrics
 maps: {...}               # named value maps for conversions
 pathSets: {...}           # named path regex lists
 pipelines: {...}          # named step lists

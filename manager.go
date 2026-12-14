@@ -4,21 +4,24 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
+	"golang.org/x/net/netutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 )
 
 // manager runs one gRPC listener per listen address and keeps them in line
@@ -39,10 +42,12 @@ type manager struct {
 }
 
 type listener struct {
-	listen string
-	addr   net.Addr
-	srv    *grpc.Server
-	router *router
+	listen   string
+	addr     net.Addr
+	lis      net.Listener
+	srv      *grpc.Server
+	router   *router
+	stopping atomic.Bool
 }
 
 // listenKey groups targets by address; every ":0" (tests) is its own port.
@@ -171,8 +176,12 @@ func (m *manager) reconcile(c *compiled, strict bool) error {
 	// a new address may be busy because an address going away holds the
 	// port (same port, other IP): stop those first, then try again
 	if len(failed) > 0 && len(gone) > 0 {
+		// free the ports now; the open calls drain in the background, so
+		// the lock (and /readyz, /status) isn't held for the drain
 		for _, l := range gone {
-			stopServer(l.srv, c.drain)
+			l.stopping.Store(true)
+			_ = l.lis.Close()
+			go stopServer(l.srv, c.drain)
 		}
 		gone = nil
 		var still []string
@@ -207,6 +216,7 @@ func (m *manager) reconcile(c *compiled, strict bool) error {
 			slog.Info("Stopping removed target", "target", name, "drain", c.drain)
 			delete(m.proxies, name)
 			go func() {
+				defer logPanic("close target")
 				time.Sleep(c.drain)
 				p.close()
 			}()
@@ -277,14 +287,128 @@ func (m *manager) serve(listen string, r *router) (*listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	srv := grpc.NewServer(grpc.Creds(m.creds))
+	lis = netutil.LimitListener(&perSource{Listener: lis, n: map[string]int{}}, maxConns)
+	srv := grpc.NewServer(serverOptions(m.creds)...)
 	gnmipb.RegisterGNMIServer(srv, r)
+	l := &listener{listen: listen, addr: lis.Addr(), lis: lis, srv: srv, router: r}
 	go func() {
-		if err := srv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		if err := srv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) && !l.stopping.Load() {
 			slog.Error("Listener stopped", "listen", listen, "error", err)
 		}
 	}()
-	return &listener{listen: listen, addr: lis.Addr(), srv: srv, router: r}, nil
+	return l, nil
+}
+
+// Limits for clients: a Set request up to 16 MiB, at most 100 calls at
+// once per connection, pings no more often than every 10 s; idle
+// connections are checked every 2 minutes and closed after 15 minutes
+// without a call. Anyone who reaches a port can connect (logins are the
+// device's), so connections are limited per listener and per address, and
+// a connection must finish its TLS handshake within 10 s.
+const (
+	maxConns     = 1000 // client connections per listener; more wait in accept
+	maxPerSource = 100  // per client address (IPv6: per /64); more are closed
+	maxClientMsg = 16 << 20
+	maxDeviceMsg = 256 << 20
+)
+
+// firstMsgAfter: a Subscribe must send its request by then (a variable so
+// tests can shorten it).
+var firstMsgAfter = 30 * time.Second
+
+// perSource closes new connections from an address that has maxPerSource
+// open already, so one client can't take all of maxConns.
+type perSource struct {
+	net.Listener
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (l *perSource) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		key := "?"
+		if h, _, err := net.SplitHostPort(c.RemoteAddr().String()); err == nil {
+			key = limitKey(h)
+		}
+		l.mu.Lock()
+		if l.n[key] >= maxPerSource {
+			l.mu.Unlock()
+			slog.Debug("Connection refused: too many from one address", "remote", key)
+			_ = c.Close()
+			continue
+		}
+		l.n[key]++
+		l.mu.Unlock()
+		return &sourceConn{Conn: c, done: func() {
+			l.mu.Lock()
+			if l.n[key]--; l.n[key] <= 0 {
+				delete(l.n, key)
+			}
+			l.mu.Unlock()
+		}}, nil
+	}
+}
+
+type sourceConn struct {
+	net.Conn
+	once sync.Once
+	done func()
+}
+
+func (c *sourceConn) Close() error {
+	c.once.Do(c.done)
+	return c.Conn.Close()
+}
+
+func serverOptions(creds credentials.TransportCredentials) []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.Creds(creds),
+		grpc.MaxRecvMsgSize(maxClientMsg),
+		grpc.MaxConcurrentStreams(100),
+		grpc.MaxHeaderListSize(64 << 10), // request metadata; the default is 16 MiB
+		grpc.ConnectionTimeout(10 * time.Second),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 2 * time.Minute, Timeout: 20 * time.Second, MaxConnectionIdle: time.Minute}),
+		grpc.ChainUnaryInterceptor(recoverUnary),
+		grpc.ChainStreamInterceptor(recoverStream),
+	}
+}
+
+// recoverUnary and recoverStream turn a panic in a call into an Internal
+// error for that call instead of ending the whole proxy.
+func recoverUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (resp any, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = panicked(info.FullMethod, v)
+		}
+	}()
+	return h(ctx, req)
+}
+
+func recoverStream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, h grpc.StreamHandler) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = panicked(info.FullMethod, v)
+		}
+	}()
+	return h(srv, ss)
+}
+
+// logPanic, deferred in background goroutines, logs a panic instead of
+// letting it end the proxy.
+func logPanic(where string) {
+	if v := recover(); v != nil {
+		slog.Error("Panic recovered", "where", where, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+	}
+}
+
+func panicked(method string, v any) error {
+	slog.Error("Call failed with a panic", "method", method, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+	return status.Error(codes.Internal, "gnmi-proxy: internal error")
 }
 
 // addrOf returns the address target name listens on.
@@ -409,7 +533,7 @@ type router struct {
 func (r *router) pick(ctx context.Context, gnmiTarget string) (*proxy, bool, error) {
 	tab, now := r.tab.Load(), time.Now()
 	found := func(rt *route, source string, strip bool) (*proxy, bool, error) {
-		mRouted.WithLabelValues(rt.p.name, source).Inc()
+		counterOf(mRouted, rt.p.name, source).Inc()
 		return rt.p, strip, nil
 	}
 	if rt := tab.match(gnmiTarget, now); rt != nil {
@@ -440,9 +564,10 @@ func (r *router) pick(ctx context.Context, gnmiTarget string) (*proxy, bool, err
 }
 
 func withoutTarget(p *gnmipb.Path) *gnmipb.Path {
-	q := proto.Clone(p).(*gnmipb.Path)
-	q.Target = ""
-	return q
+	if p == nil {
+		return nil
+	}
+	return &gnmipb.Path{Origin: p.GetOrigin(), Elem: p.GetElem(), Element: p.GetElement()} //nolint:staticcheck // Element kept as sent (refused later)
 }
 
 func (r *router) Capabilities(ctx context.Context, req *gnmipb.CapabilityRequest) (*gnmipb.CapabilityResponse, error) {
@@ -459,8 +584,8 @@ func (r *router) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.GetRe
 		return nil, err
 	}
 	if strip {
-		req = proto.Clone(req).(*gnmipb.GetRequest)
-		req.Prefix = withoutTarget(req.GetPrefix())
+		// shallow: only the prefix changes
+		req = &gnmipb.GetRequest{Prefix: withoutTarget(req.GetPrefix()), Path: req.GetPath(), Type: req.GetType(), Encoding: req.GetEncoding(), UseModels: req.GetUseModels(), Extension: req.GetExtension()}
 	}
 	return p.Get(ctx, req)
 }
@@ -471,16 +596,34 @@ func (r *router) Set(ctx context.Context, req *gnmipb.SetRequest) (*gnmipb.SetRe
 		return nil, err
 	}
 	if strip {
-		req = proto.Clone(req).(*gnmipb.SetRequest)
-		req.Prefix = withoutTarget(req.GetPrefix())
+		req = &gnmipb.SetRequest{Prefix: withoutTarget(req.GetPrefix()), Delete: req.GetDelete(), Replace: req.GetReplace(), Update: req.GetUpdate(), UnionReplace: req.GetUnionReplace(), Extension: req.GetExtension()}
 	}
 	return p.Set(ctx, req)
 }
 
 func (r *router) Subscribe(stream gnmipb.GNMI_SubscribeServer) error {
-	first, err := stream.Recv()
-	if err != nil {
-		return err
+	// the first message names the target: a stream that sends none would
+	// hold its connection for ever
+	type recv struct {
+		m   *gnmipb.SubscribeRequest
+		err error
+	}
+	got := make(chan recv, 1)
+	go func() {
+		m, err := stream.Recv()
+		got <- recv{m, err}
+	}()
+	var first *gnmipb.SubscribeRequest
+	select {
+	case g := <-got:
+		if g.err != nil {
+			return g.err
+		}
+		first = g.m
+	case <-time.After(firstMsgAfter):
+		return status.Errorf(codes.DeadlineExceeded, "gnmi-proxy: no subscription request within %s", firstMsgAfter)
+	case <-stream.Context().Done():
+		return stream.Context().Err()
 	}
 	p, strip, err := r.pick(stream.Context(), first.GetSubscribe().GetPrefix().GetTarget())
 	if err != nil {
@@ -490,4 +633,14 @@ func (r *router) Subscribe(stream gnmipb.GNMI_SubscribeServer) error {
 		first.GetSubscribe().Prefix = withoutTarget(first.GetSubscribe().GetPrefix())
 	}
 	return p.subscribe(stream, first)
+}
+
+// limitKey is what per-source limits count by: the address, IPv6 by its
+// /64 (one host usually has a whole /64 to pick addresses from).
+func limitKey(host string) string {
+	ip := net.ParseIP(host)
+	if ip == nil || ip.To4() != nil {
+		return host
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }

@@ -68,9 +68,8 @@ Jumps are defined in their own file, given at start:
 gnmi-proxy -config proxy.yaml -jumps jumps.yaml
 ```
 
-The [config API](admin.md#config-api) never reads or writes it, and `GET /config`
-doesn't show it: keys and passwords stay out of reach of API users, and a pushed
-config can only use the jumps that exist. The file and the files it names are
+Keeping it apart from the config means the config can be shared (a
+ConfigMap, a repository) without the keys and passwords. The file and the files it names are
 watched and reloaded live like the config. Relative paths in it are relative to
 the jumps file.
 
@@ -113,7 +112,10 @@ How it works:
 
 - **SSH:** one connection per jump, shared by all targets behind it, kept alive
   (every 30 s) and reconnected when it breaks. Device connections are SSH
-  `direct-tcpip` channels, like `ssh -J`.
+  `direct-tcpip` channels, like `ssh -J`. A device the jump can't reach fails
+  on its own; the shared connection stays up for the others (it is only
+  replaced when the jump stops answering). Targets that dial while the SSH
+  handshake runs wait for it rather than opening their own.
 - **SOCKS5, HTTP CONNECT:** a new tunnel per device connection.
 - **Names** in `upstream` are resolved by the jump, so they can be names only the
   far side knows.

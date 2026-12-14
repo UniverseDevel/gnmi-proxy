@@ -32,7 +32,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"sigs.k8s.io/yaml"
 )
 
 // runProxy starts a proxy (store + manager) from config text written to
@@ -396,6 +395,41 @@ func TestJumps(t *testing.T) {
 			t.Errorf("via %s: got %v, want Unavailable", via, err)
 		}
 	}
+
+	// a device the jump can't reach leaves the shared SSH connection up
+	jumps, _, err := loadJumps(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := jumps["bastion"]
+	defer j.close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	up := startDevice(t, &fakeDevice{})
+	c1, err := j.DialContext(ctx, "tcp", up)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	before := j.client
+	closed := lis0(t)
+	if _, err := j.DialContext(ctx, "tcp", closed); err == nil {
+		t.Fatal("dial of a closed port worked")
+	}
+	if j.client != before || before == nil {
+		t.Errorf("SSH connection replaced after one refused dial")
+	}
+}
+
+// lis0 returns an address where nothing listens.
+func lis0(t *testing.T) string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	return addr
 }
 
 func TestChainCompileErrors(t *testing.T) {
@@ -440,23 +474,6 @@ func TestChainCompileErrors(t *testing.T) {
 	}
 }
 
-func TestPushLimitsDial(t *testing.T) {
-	cur, err := compileText(t, `{admin: {socket: /tmp/x.sock, allowedUpstreams: [192.0.2.0/24]}, targets: [{name: a, listen: ":57000", upstream: "203.0.113.5:57400"}]}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := new(Config)
-	if err := yaml.Unmarshal([]byte(`{admin: {socket: /tmp/x.sock, allowedUpstreams: [192.0.2.0/24]}, targets: [{name: a, listen: ":57000", upstream: "203.0.113.5:57400", dial: {tls: verify, ca: ../ca.pem}}]}`), cfg); err != nil {
-		t.Fatal(err)
-	}
-	got := pushRefusals(cur, &compiled{cfg: cfg})
-	if len(got) != 2 {
-		t.Errorf("got %v, want: dial change needs an allowed upstream, and ca outside the dir", got)
-	}
-}
-
-// One front proxy: a local device direct, and two remote proxies, each
-// through its own jump, picked there by name.
 func TestMixedPaths(t *testing.T) {
 	dir := t.TempDir()
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)

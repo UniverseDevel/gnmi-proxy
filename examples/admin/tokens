@@ -1,8 +1,0 @@
-# One token per line: <name> <scopes> sha256:<hash of the token>
-# Scopes: read (GET /config, /status, /config/history), check (POST
-# /config/check), write (PUT /config, rollback, confirm, reload; also needs
-# gnmi-proxy -admin-write). Make a token and its line:
-#   openssl rand -hex 32 > ops.token
-#   gnmi-proxy -hash-token < ops.token
-# The hash below is of an example text; replace it.
-ops read,check,write sha256:de9ac0c73d5ad73895c569b3e52e8a23f03cf77c050deb0f9f44ba5bbabdb668

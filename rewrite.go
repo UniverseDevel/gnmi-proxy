@@ -1,49 +1,116 @@
 package main
 
 import (
+	"bytes"
 	"regexp"
 	"sort"
 	"strings"
 
 	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // pathString renders prefix+path as "origin:elem/elem[key=value]", the form
 // rules match against. gnmiext puts the module in the first element's name
 // and no origin; devices like IOS-XR reply with the module as origin. Both
 // render the same way.
-func pathString(prefix, p *gnmipb.Path) string {
-	var elems []*gnmipb.PathElem
+func pathString(prefix, p *gnmipb.Path) string { return renderPath(prefix, p, false) }
+
+// leafPath is pathString with module prefixes dropped from every element but
+// the first ("a/m:b" -> "a/b"), as the JSON walk does: sensitive values and
+// conversions match on it, so a client can't dodge a pattern by asking for
+// "m:password" instead of "password".
+func leafPath(prefix, p *gnmipb.Path) string { return renderPath(prefix, p, true) }
+
+func renderPath(prefix, p *gnmipb.Path, strip bool) string {
 	origin := p.GetOrigin()
-	if prefix != nil {
-		elems = append(elems, prefix.GetElem()...)
-		if origin == "" {
-			origin = prefix.GetOrigin()
+	if origin == "" {
+		origin = prefix.GetOrigin()
+	}
+	var w pathWriter
+	w.strip = strip
+	n := len(origin) + 1
+	for _, part := range [][]*gnmipb.PathElem{prefix.GetElem(), p.GetElem()} {
+		for _, e := range part {
+			n += len(e.GetName()) + 1
+			for k, v := range e.GetKey() {
+				n += len(k) + len(v) + 3
+			}
 		}
 	}
-	elems = append(elems, p.GetElem()...)
-	var b strings.Builder
-	if origin != "" {
-		b.WriteString(origin)
-		b.WriteString(":")
+	w.b.Grow(n)
+	w.origin(origin)
+	for _, e := range prefix.GetElem() {
+		w.elem(e)
 	}
-	for i, e := range elems {
-		if i > 0 {
-			b.WriteString("/")
-		}
-		b.WriteString(e.GetName())
-		keys := make([]string, 0, len(e.GetKey()))
-		for k := range e.GetKey() {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			b.WriteString("[" + k + "=" + e.GetKey()[k] + "]")
-		}
+	for _, e := range p.GetElem() {
+		w.elem(e)
 	}
-	return b.String()
+	return w.b.String()
 }
+
+// pathWriter builds a path string element by element, so a caller can look
+// at every step without rendering the path from the start each time.
+type pathWriter struct {
+	b       strings.Builder
+	n       int
+	strip   bool
+	keys    []string
+	nameEnd int // length of b after the last element's name (before its keys)
+}
+
+func (w *pathWriter) origin(o string) {
+	if o != "" {
+		w.b.WriteString(o)
+		w.b.WriteString(":")
+	}
+}
+
+func (w *pathWriter) elem(e *gnmipb.PathElem) {
+	if w.n > 0 {
+		w.b.WriteString("/")
+	}
+	name := e.GetName()
+	if w.strip && w.n > 0 {
+		name = stripPrefix(name)
+	}
+	w.b.WriteString(name)
+	w.nameEnd = w.b.Len()
+	w.n++
+	km := e.GetKey()
+	if len(km) == 0 {
+		return
+	}
+	w.keys = w.keys[:0]
+	for k := range km {
+		w.keys = append(w.keys, k)
+	}
+	if len(w.keys) > 1 {
+		sort.Strings(w.keys)
+	}
+	for _, k := range w.keys {
+		w.b.WriteString("[")
+		w.b.WriteString(k)
+		w.b.WriteString("=")
+		w.b.WriteString(km[k])
+		w.b.WriteString("]")
+	}
+}
+
+// usesElement reports whether a path uses the deprecated element field
+// (strings instead of elem). Rules, masking and conversions only read elem,
+// so such paths are refused rather than passed by them.
+func usesElement(ps ...*gnmipb.Path) bool {
+	for _, p := range ps {
+		if len(p.GetElement()) > 0 { //nolint:staticcheck // checking for the deprecated field
+			return true
+		}
+	}
+	return false
+}
+
+var errElement = status.Error(codes.InvalidArgument, "gnmi-proxy: the deprecated path field element is not supported; use elem")
 
 type pair struct{ from, to string }
 
@@ -58,22 +125,31 @@ func (rw rewriter) str(s string) string {
 }
 
 func (rw rewriter) bytes(b []byte) []byte {
-	if len(rw) == 0 {
-		return b
+	for _, p := range rw {
+		if bytes.Contains(b, []byte(p.from)) {
+			b = bytes.ReplaceAll(b, []byte(p.from), []byte(p.to))
+		}
 	}
-	return []byte(rw.str(string(b)))
+	return b
 }
 
+// path, update and notification build new messages (the input is shared
+// with the caller and never changed) without deep copies: only what is
+// renamed is new.
 func (rw rewriter) path(p *gnmipb.Path) *gnmipb.Path {
 	if p == nil || len(rw) == 0 {
 		return p
 	}
-	q := proto.Clone(p).(*gnmipb.Path)
-	for _, e := range q.GetElem() {
-		e.Name = rw.str(e.GetName())
-		for k, v := range e.GetKey() {
-			e.Key[k] = rw.str(v)
+	q := &gnmipb.Path{Origin: p.GetOrigin(), Target: p.GetTarget(), Element: p.GetElement(), Elem: make([]*gnmipb.PathElem, len(p.GetElem()))} //nolint:staticcheck // Element is kept as sent
+	for i, e := range p.GetElem() {
+		ne := &gnmipb.PathElem{Name: rw.str(e.GetName())}
+		if len(e.GetKey()) > 0 {
+			ne.Key = make(map[string]string, len(e.GetKey()))
+			for k, v := range e.GetKey() {
+				ne.Key[k] = rw.str(v)
+			}
 		}
+		q.Elem[i] = ne
 	}
 	return q
 }
@@ -98,21 +174,20 @@ func (rw rewriter) update(u *gnmipb.Update) *gnmipb.Update {
 	if u == nil || len(rw) == 0 {
 		return u
 	}
-	q := proto.Clone(u).(*gnmipb.Update)
-	q.Path = rw.path(u.GetPath())
-	q.Val = rw.value(u.GetVal())
-	return q
+	return &gnmipb.Update{Path: rw.path(u.GetPath()), Val: rw.value(u.GetVal()), Value: u.GetValue(), Duplicates: u.GetDuplicates()} //nolint:staticcheck // Value is kept as sent
 }
 
 func (rw rewriter) notification(n *gnmipb.Notification) *gnmipb.Notification {
 	if n == nil || len(rw) == 0 {
 		return n
 	}
-	q := proto.Clone(n).(*gnmipb.Notification)
+	q := shallowNotif(n)
 	q.Prefix = rw.path(n.GetPrefix())
+	q.Update = make([]*gnmipb.Update, len(n.GetUpdate()))
 	for i, u := range n.GetUpdate() {
 		q.Update[i] = rw.update(u)
 	}
+	q.Delete = make([]*gnmipb.Path, len(n.GetDelete()))
 	for i, d := range n.GetDelete() {
 		q.Delete[i] = rw.path(d)
 	}

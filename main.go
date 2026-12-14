@@ -5,14 +5,14 @@
 package main
 
 import (
-	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -23,17 +23,12 @@ func main() {
 	check := flag.Bool("check", false, "load and validate the config, then exit")
 	against := flag.String("against", "", "with -check: also list what changes compared to this (running) config file")
 	showVersion := flag.Bool("version", false, "print the version and exit")
-	adminWrite := flag.Bool("admin-write", false, "allow config pushes through the admin API (callers also need the write scope)")
-	hashTok := flag.Bool("hash-token", false, "read a token from stdin and print the line part for admin.tokenFile, then exit")
-	flag.StringVar(&jumpsFile, "jumps", "", "jumps file (SSH, SOCKS5, HTTP CONNECT) for dial.via; never readable or writable through the admin API")
+	flag.StringVar(&jumpsFile, "jumps", "", "jumps file (SSH, SOCKS5, HTTP CONNECT) for dial.via, kept apart from the config")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println("gnmi-proxy", version)
 		return
-	}
-	if *hashTok {
-		os.Exit(runHashToken())
 	}
 
 	level := slog.LevelInfo
@@ -60,47 +55,48 @@ func main() {
 	if err := m.reconcile(s.current(), true); err != nil {
 		os.Exit(1)
 	}
-	a := &adminServer{store: s, mgr: m, write: *adminWrite}
-	a.reconcile(s.current())
-	s.keepHistory = *adminWrite
-	if *adminWrite && s.current().admin.authConfigured() {
-		if err := s.saveHistory(s.current()); err != nil {
-			slog.Warn("Config history not saved", "error", err)
+	a := &adminServer{store: s, mgr: m}
+	// set before the admin API starts, so a POST /reload from it is applied
+	warnSkip := func(old, c *compiled) {
+		names := skipVerify(c)
+		if len(names) > 0 && (old == nil || !slices.Equal(names, skipVerify(old))) {
+			slog.Warn("These targets don't check the device's certificate (upstreamTLS skip-verify, the default): client logins they pass on could be read by a man in the middle; use verify outside a lab", "targets", names)
 		}
 	}
-	s.apply = func(_, c *compiled) {
+	s.apply = func(old, c *compiled) {
 		_ = m.reconcile(c, false)
 		a.reconcile(c)
+		if old != c {
+			warnSkip(old, c)
+		}
 	}
+	a.reconcile(s.current())
+	warnSkip(nil, s.current())
 	slog.Info("Started", "version", version, "config", *cfgPath)
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	go s.watch(3*time.Second, hup)
+	// addresses that were busy (at start or on a reload) are tried again
+	go func() {
+		for range time.Tick(10 * time.Second) {
+			if !m.ready() || !a.up() {
+				s.retry()
+			}
+		}
+	}()
 
 	term := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM, os.Interrupt)
 	sig := <-term
 	slog.Info("Shutting down", "signal", sig.String(), "drain", s.current().drain)
 	m.shutdown(s.current().drain)
+	a.close()
 }
 
-// runHashToken prints "sha256:<hex>" for a token read from stdin, so the
-// token itself never shows up in the shell history or the process list.
-func runHashToken() int {
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-	tok := strings.TrimRight(line, "\r\n")
-	if tok == "" {
-		fmt.Fprintln(os.Stderr, "error: no token on stdin", err)
-		return 1
-	}
-	if len(tok) < 16 {
-		fmt.Fprintln(os.Stderr, "error: use a token of 16 characters or more (e.g. openssl rand -hex 32)")
-		return 1
-	}
-	fmt.Println(hashToken(tok))
-	return 0
-}
+// debugOn reports whether -v is on; hot paths check it before building
+// log arguments.
+func debugOn() bool { return slog.Default().Enabled(context.Background(), slog.LevelDebug) }
 
 // runCheck validates a config file and prints a summary (and, with against,
 // the changes compared to that file). It returns the exit code.
@@ -132,4 +128,21 @@ func runCheck(path, against string) int {
 		fmt.Println("  " + ch)
 	}
 	return 0
+}
+
+// skipVerify lists the targets that use TLS to the device without checking
+// its certificate.
+func skipVerify(c *compiled) []string {
+	var out []string
+	for _, name := range sortedKeys(c.targets) {
+		t := c.targets[name]
+		mode := t.UpstreamTLS
+		if t.Target.Dial != nil && t.Target.Dial.TLS != "" {
+			mode = t.Target.Dial.TLS
+		}
+		if mode == "" || mode == "skip-verify" {
+			out = append(out, name)
+		}
+	}
+	return out
 }

@@ -1,5 +1,5 @@
-# Jumps for proxy.yaml (start flag -jumps). The config API never reads or
-# writes this file. Relative paths are relative to this file.
+# Jumps for proxy.yaml (start flag -jumps), kept apart from the config.
+# Relative paths are relative to this file.
 jumps:
   # an SSH bastion in front of site B; with a key file instead of the agent:
   #   key: keys/id_ed25519   (no passphrase), knownHosts: keys/known_hosts

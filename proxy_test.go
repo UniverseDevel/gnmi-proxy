@@ -30,6 +30,7 @@ type fakeDevice struct {
 	lastUser string
 	lastMD   metadata.MD
 	gets     atomic.Int64
+	fail     error // returned by Get, if set
 }
 
 const ifConfigs = `{"interface-configuration":[{"interface-name":"MgmtEth0/RP0/CPU0/0"},{"interface-name":"GigabitEthernet0/0/0/0"},{"interface-name":"GigabitEthernet0/0/0/1"}]}`
@@ -39,6 +40,9 @@ func (f *fakeDevice) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.G
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastGet = req
+	if f.fail != nil {
+		return nil, f.fail
+	}
 	md, _ := metadata.FromIncomingContext(ctx)
 	f.lastMD = md
 	if u := md.Get("username"); len(u) > 0 {
@@ -146,7 +150,8 @@ func setupWith(t *testing.T, config string, dev *fakeDevice) gnmipb.GNMIClient {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &store{cur: c}
+	s := &store{}
+	s.cur.Store(c)
 	p, err := newProxy("r1", s, c.targets["r1"])
 	if err != nil {
 		t.Fatal(err)

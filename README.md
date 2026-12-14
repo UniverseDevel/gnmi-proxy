@@ -34,9 +34,8 @@ proxy's port instead of the device.
   [Chaining](docs/chaining.md)
 - **Reload everything live**, devices included: add, change or remove one without
   interrupting the others; open calls drain. [Reloading](docs/reloading.md)
-- **Operate it**: health and readiness checks, Prometheus metrics, and an
-  authenticated config API to read, check, push and roll back the config.
-  [Admin endpoint and config API](docs/admin.md)
+- **Operate it**: health and readiness checks, Prometheus metrics.
+  [Admin endpoint](docs/admin.md)
 - **Run it anywhere**: a static binary, a systemd service, a container image,
   containerlab, Kubernetes. [Deployment](docs/deployment.md)
 
@@ -68,8 +67,8 @@ Then point your client at port 57401. Next steps:
 | [Sharing a port](docs/shared-port.md) | routing by name, per-name certificates |
 | [Chaining](docs/chaining.md) | proxy to proxy, loop guard, SSH/SOCKS5/HTTP CONNECT jumps |
 | [Reloading](docs/reloading.md) | what applies live, draining, signals |
-| [Admin endpoint and config API](docs/admin.md) | health, metrics, config API, `gnmi-proxy-ctl` |
-| [Security](docs/security.md) | TLS, credentials, logs, config API hardening |
+| [Admin endpoint](docs/admin.md) | health, readiness, metrics |
+| [Security](docs/security.md) | TLS, credentials, client limits, masking, admin endpoint |
 | [Deployment](docs/deployment.md) | binary, `deploy.sh`, container image, containerlab, Kubernetes |
 | [Development](docs/development.md) | tests, source layout, CI |
 

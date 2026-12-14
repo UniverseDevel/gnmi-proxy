@@ -30,8 +30,7 @@ docker build --build-arg VERSION=dev -t gnmi-proxy .      # from a checkout
 - Mount the config's **directory**, not the single file: editors and Kubernetes
   replace the file, which a single-file bind mount doesn't see, so live reload
   would miss the change.
-- Mount it read-write if pushes through the [config API](admin.md#config-api)
-  should be saved.
+- The proxy never writes the config; mount the directory read-only.
 - With many ports, `--network host` is simpler than `-p` for each.
 - `docker kill -s HUP gnmi-proxy` reloads; `docker stop` drains for
   `drainTimeout` (give it `-t` longer than that).
@@ -54,31 +53,24 @@ STATION=user@host CONFIG=proxy.yaml RUN=docker ./deploy.sh     # container gnmi-
 | `config` | copy `CONFIG`, check it on the host against the running one, then swap it in (applied live) |
 | `reload` | reload at once (SIGHUP) |
 | `logs` | follow the log |
-| `token` | (`RUN=docker`) make an admin token on the host: `admin.token` (secret, 0600, never printed) and its hash in `tokens` |
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `STATION` | required | SSH target |
 | `CONFIG` | required for `all`, `config` | local config file |
 | `RUN` | `systemd` | `systemd` or `docker` |
-| `ARGS` | `-v` | extra flags, e.g. `-v -admin-write` |
+| `ARGS` | none | extra flags, e.g. `-v` (debug log) or `-jumps=jumps.yml`; only plain flags (`-name` or `-name=value`) are accepted; a `-jumps=` flag is also used for the `-check` before each swap |
 
 On the host everything lives in `~/gnmi-proxy/`: the config `gnmi-proxy.yaml`
-(the one that counts; edit it there or push through the API), `tokens`,
-`admin.token`, the history, and `gnmi-proxy-ctl`. With `RUN=docker` the
+(the one that counts; edit it there, or replace it with `deploy.sh config`).
+With `RUN=docker` the
 container uses host networking, restarts with Docker (`unless-stopped`), runs as
-the SSH user and mounts `~/gnmi-proxy` read-write at `/etc/gnmi-proxy`. The
-first Docker deploy stops and disables a systemd unit of the same name.
-
-A host set up for the config API:
-
-```bash
-STATION=user@host CONFIG=proxy.yaml RUN=docker ARGS="-v -admin-write" ./deploy.sh all
-STATION=user@host RUN=docker ./deploy.sh token
-# add an admin section with socket /etc/gnmi-proxy/admin.sock and tokenFile tokens
-STATION=user@host CONFIG=proxy.yaml RUN=docker ./deploy.sh config
-ssh user@host gnmi-proxy/gnmi-proxy-ctl status
-```
+the SSH user and mounts `~/gnmi-proxy` read-only at `/etc/gnmi-proxy`. It sees nothing else of the host: with
+[jumps](chaining.md#jumps), put the jumps file, its keys and the `knownHosts`
+file in `~/gnmi-proxy/` and name them relative to it (the default
+`~/.ssh/known_hosts` and an SSH agent are not available in the container).
+The first Docker deploy stops and disables a systemd unit of the same name. The
+systemd unit is sandboxed: it writes nothing, sees the home read-only, and gets no new privileges, devices or kernel tunables.
 
 ## containerlab
 
@@ -115,8 +107,11 @@ kubectl apply -k deploy/kubernetes
   `--target`.
 - **Hardened:** non-root, read-only root filesystem, no capabilities, seccomp
   `RuntimeDefault`.
-- **Config API:** the ConfigMap is read-only, so pushes get `409`; change the
-  ConfigMap (GitOps) instead. Reads and checks work if you enable them.
+- **Config changes:** edit the ConfigMap (GitOps, `kubectl apply -k`). Check
+  the file first with the same image, e.g. in CI: `docker run --rm -v
+  "$PWD:/c:ro" <image> -check -config /c/proxy.yaml` (the pod's filesystem is
+  read-only, and a broken ConfigMap is only logged: the pod keeps the running
+  config).
 - `terminationGracePeriodSeconds` (30) must exceed `drainTimeout`.
 - Use it as a base in an overlay to change the image tag, replicas or Service
   type.

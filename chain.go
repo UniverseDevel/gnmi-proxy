@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,7 +20,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"text/template"
 	"time"
 
 	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
@@ -68,11 +66,11 @@ func renderName(text string, t Target) (string, error) {
 	if text == "" || !strings.Contains(text, "{{") {
 		return text, nil
 	}
-	tm, err := template.New("dial").Option("missingkey=error").Parse(text)
+	tm, err := parseTemplate("dial", text, "error")
 	if err != nil {
 		return "", err
 	}
-	var b bytes.Buffer
+	var b capped
 	if err := tm.Execute(&b, map[string]any{"name": t.Name, "vars": t.Vars}); err != nil {
 		return "", err
 	}
@@ -247,8 +245,8 @@ func hopsOut(in metadata.MD, id string) (string, error) {
 
 // ---- jumps ----
 
-// jumpsFile is set by the start flag -jumps; the config file and the
-// config API can't change it.
+// jumpsFile is set by the start flag -jumps; the config file can't change
+// it.
 var jumpsFile string
 
 type JumpsConfig struct {
@@ -288,11 +286,13 @@ type jump struct {
 	name, kind, addr, key string
 	via                   *jump
 
-	ssh *ssh.ClientConfig
+	ssh   *ssh.ClientConfig
+	agent bool // sign with the SSH agent (a connection to it per handshake)
 
-	mu     sync.Mutex
-	client *ssh.Client
-	closed bool
+	mu         sync.Mutex
+	client     *ssh.Client
+	connecting chan struct{} // closed when the running handshake ends
+	closed     bool
 
 	user, pass string
 }
@@ -418,7 +418,7 @@ func compileJump(name string, def JumpDef, dir string) (*jump, []string, error) 
 			}
 			cfg.Auth = []ssh.AuthMethod{ssh.PublicKeys(signer)}
 		case s.Agent:
-			cfg.Auth = []ssh.AuthMethod{ssh.PublicKeysCallback(agentSigners)}
+			j.agent = true
 		default:
 			return nil, nil, fmt.Errorf("ssh: set key (a private key file) or agent: true")
 		}
@@ -471,16 +471,18 @@ func compileJump(name string, def JumpDef, dir string) (*jump, []string, error) 
 	return j, files, nil
 }
 
-func agentSigners() ([]ssh.Signer, error) {
+// agentConn connects to the SSH agent; the caller closes it after the
+// handshake (the signers need it until then).
+func agentConn() (net.Conn, ssh.AuthMethod, error) {
 	sock := os.Getenv("SSH_AUTH_SOCK")
 	if sock == "" {
-		return nil, fmt.Errorf("agent: SSH_AUTH_SOCK is not set")
+		return nil, nil, fmt.Errorf("agent: SSH_AUTH_SOCK is not set")
 	}
 	conn, err := net.Dial("unix", sock)
 	if err != nil {
-		return nil, fmt.Errorf("agent: %w", err)
+		return nil, nil, fmt.Errorf("agent: %w", err)
 	}
-	return agent.NewClient(conn).Signers()
+	return conn, ssh.PublicKeysCallback(agent.NewClient(conn).Signers), nil
 }
 
 // parent dials through the jump's own via, or directly.
@@ -516,10 +518,30 @@ func (j *jump) dial(ctx context.Context, network, addr string) (net.Conn, error)
 				return nil, err
 			}
 			conn, err := cl.DialContext(ctx, network, addr)
+			if err != nil && ctx.Err() != nil {
+				// timed out: the connection may be half-open; check it in
+				// the background so the next dial gets a fresh one
+				go func() {
+					defer logPanic("jump probe")
+					if probe(cl) != nil {
+						j.drop(cl)
+					}
+				}()
+			}
 			if err == nil || attempt > 0 || ctx.Err() != nil {
 				return conn, err
 			}
-			// the SSH connection may have died: reconnect once
+			// the jump refused this one address (device down, port
+			// closed): the SSH connection is fine and stays for the others
+			var oce *ssh.OpenChannelError
+			if errors.As(err, &oce) {
+				return nil, err
+			}
+			// otherwise ask the jump whether the connection still lives;
+			// only a dead one is dropped and dialled again (once)
+			if probe(cl) == nil {
+				return nil, err
+			}
 			j.drop(cl)
 		}
 	case "socks5":
@@ -549,15 +571,67 @@ func (c ctxDialer) DialContext(ctx context.Context, network, addr string) (net.C
 }
 
 // sshClient returns the jump's SSH connection, connecting if needed. One
-// connection serves all targets behind the jump.
+// connection serves all targets behind the jump. The lock is not held
+// during the handshake: callers that come meanwhile wait for it (or for
+// their own context), and drop and close don't block on a slow jump.
 func (j *jump) sshClient(ctx context.Context) (*ssh.Client, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.closed {
-		return nil, fmt.Errorf("jump %s was removed", j.name)
+	for {
+		j.mu.Lock()
+		if j.closed {
+			j.mu.Unlock()
+			return nil, fmt.Errorf("jump %s was removed", j.name)
+		}
+		if j.client != nil {
+			cl := j.client
+			j.mu.Unlock()
+			return cl, nil
+		}
+		if wait := j.connecting; wait != nil {
+			j.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		j.connecting = done
+		j.mu.Unlock()
+
+		cl, err := j.handshake(ctx)
+
+		j.mu.Lock()
+		j.connecting = nil
+		close(done)
+		if err == nil && j.closed {
+			_ = cl.Close()
+			err = fmt.Errorf("jump %s was removed", j.name)
+		}
+		if err != nil {
+			j.mu.Unlock()
+			return nil, err
+		}
+		j.client = cl
+		j.mu.Unlock()
+		slog.Info("Jump connected", "jump", j.name, "address", j.addr)
+		go j.keepalive(cl)
+		return cl, nil
 	}
-	if j.client != nil {
-		return j.client, nil
+}
+
+// handshake opens a new SSH connection to the jump.
+func (j *jump) handshake(ctx context.Context) (*ssh.Client, error) {
+	cfg := j.ssh
+	if j.agent {
+		ac, auth, err := agentConn()
+		if err != nil {
+			return nil, err
+		}
+		defer ac.Close()
+		c := *j.ssh
+		c.Auth = []ssh.AuthMethod{auth}
+		cfg = &c
 	}
 	conn, err := j.parent(ctx, "tcp", j.addr)
 	if err != nil {
@@ -566,19 +640,15 @@ func (j *jump) sshClient(ctx context.Context) (*ssh.Client, error) {
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	} else {
-		_ = conn.SetDeadline(time.Now().Add(j.ssh.Timeout))
+		_ = conn.SetDeadline(time.Now().Add(cfg.Timeout))
 	}
-	c, chans, reqs, err := ssh.NewClientConn(conn, j.addr, j.ssh)
+	c, chans, reqs, err := ssh.NewClientConn(conn, j.addr, cfg)
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("ssh %s: %w", j.addr, err)
 	}
 	_ = conn.SetDeadline(time.Time{})
-	cl := ssh.NewClient(c, chans, reqs)
-	j.client = cl
-	slog.Info("Jump connected", "jump", j.name, "address", j.addr)
-	go j.keepalive(cl)
-	return cl, nil
+	return ssh.NewClient(c, chans, reqs), nil
 }
 
 func (j *jump) keepalive(cl *ssh.Client) {
@@ -595,12 +665,30 @@ func (j *jump) keepalive(cl *ssh.Client) {
 			j.drop(cl)
 			return
 		case <-tick.C:
-			if _, _, err := cl.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			if err := probe(cl); err != nil {
 				slog.Warn("Jump connection lost", "jump", j.name, "error", err)
 				j.drop(cl)
 				return
 			}
 		}
+	}
+}
+
+// probeTimeout bounds a keepalive: a half-open connection never answers.
+const probeTimeout = 10 * time.Second
+
+// probe asks the jump whether the connection still lives.
+func probe(cl *ssh.Client) error {
+	errc := make(chan error, 1)
+	go func() {
+		_, _, err := cl.SendRequest("keepalive@openssh.com", true, nil)
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		return err
+	case <-time.After(probeTimeout):
+		return fmt.Errorf("no answer to a keepalive in %s", probeTimeout)
 	}
 }
 

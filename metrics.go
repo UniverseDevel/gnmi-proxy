@@ -1,6 +1,8 @@
 package main
 
 import (
+	"sync/atomic"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"google.golang.org/grpc/connectivity"
@@ -8,6 +10,29 @@ import (
 
 // version is set at build time (-ldflags "-X main.version=v1.2.3").
 var version = "dev"
+
+// lazyCounter looks its series up on first use and keeps it, so hot paths
+// skip the label lookup, and a config that is only checked (never used)
+// creates no series.
+type lazyCounter struct {
+	vec    *prometheus.CounterVec
+	labels []string
+	c      atomic.Pointer[prometheus.Counter]
+}
+
+func newLazy(vec *prometheus.CounterVec, labels ...string) *lazyCounter {
+	return &lazyCounter{vec: vec, labels: labels}
+}
+
+func (l *lazyCounter) Inc() {
+	c := l.c.Load()
+	if c == nil {
+		x := l.vec.WithLabelValues(l.labels...)
+		c = &x
+		l.c.Store(c)
+	}
+	(*c).Inc()
+}
 
 var (
 	registry = prometheus.NewRegistry()

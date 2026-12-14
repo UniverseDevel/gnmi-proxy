@@ -10,8 +10,8 @@
 | [Sharing a port](shared-port.md) | many targets on one address, picked by name; per-name certificates |
 | [Chaining](chaining.md) | proxy to proxy by name, verified TLS, loop guard; devices through SSH, SOCKS5 or HTTP CONNECT jumps |
 | [Reloading](reloading.md) | what applies live and how, draining, signals |
-| [Admin endpoint and config API](admin.md) | health, readiness, Prometheus metrics; reading, checking and pushing the config over HTTP |
-| [Security](security.md) | TLS, device credentials, what the proxy logs, hardening the config API |
+| [Admin endpoint](admin.md) | health, readiness, Prometheus metrics |
+| [Security](security.md) | TLS, device credentials, client limits, masking, what the proxy logs |
 | [Deployment](deployment.md) | binary, `deploy.sh` (systemd or Docker), container image, containerlab, Kubernetes |
 | [Development](development.md) | tests, source layout, CI, releases |
 

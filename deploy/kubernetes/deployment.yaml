@@ -32,7 +32,9 @@ spec:
             httpGet: {path: /readyz, port: admin}
           resources:
             requests: {cpu: 50m, memory: 64Mi}
-            limits: {memory: 256Mi}
+            # a Get reply is decoded to mask and convert it (a few times its
+            # size); raise this for devices with very large configs
+            limits: {memory: 1Gi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

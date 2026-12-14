@@ -1,7 +1,7 @@
 # Config for the proxy node of gnmi-proxy.clab.yaml. Containerlab node names
 # resolve inside the lab network. The client's login is passed to the device.
 admin:
-  listen: ":9090"            # /healthz, /readyz, /metrics (no config API without TLS)
+  listen: ":9090"            # /healthz, /readyz, /metrics
 targets:
   - name: srl1
     listen: ":57400"

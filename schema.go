@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/openconfig/goyang/pkg/yang"
 )
@@ -30,8 +31,9 @@ type schema struct {
 	modules   int
 	errors    int
 
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	warned map[string]bool
+	full   atomic.Bool // maxWarned reached: callers skip building the key
 }
 
 func (s *schema) summary() string {
@@ -77,13 +79,39 @@ func (s *schema) listKeys(module string, names []string) []string {
 			return k
 		}
 	}
+	if s.full.Load() {
+		return nil
+	}
+	s.warnOnce(module+":"+p, "List keys unknown; its leaves are matched without keys (add the model to schema.dirs or the list to schema.listKeys)", "module", module, "list", p)
+	return nil
+}
+
+// maxWarned bounds the paths warned about: they come from devices and
+// clients, so without a limit the set could grow without end.
+const maxWarned = 1000
+
+// warnOnce logs msg the first time for key, for up to maxWarned keys.
+func (s *schema) warnOnce(key, msg string, args ...any) {
+	// the common case (already warned) only takes the read lock
+	s.mu.RLock()
+	done := s.warned[key]
+	s.mu.RUnlock()
+	if done {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.warned[module+":"+p] {
-		s.warned[module+":"+p] = true
-		slog.Warn("List keys unknown; its leaves are matched without keys (add the model to schema.dirs or the list to schema.listKeys)", "module", module, "list", p)
+	if s.warned[key] {
+		return
 	}
-	return nil
+	if len(s.warned) >= maxWarned {
+		if !s.full.Swap(true) {
+			slog.Warn("Too many unknown schema paths; not logging more of them", "limit", maxWarned)
+		}
+		return
+	}
+	s.warned[key] = true
+	slog.Warn(msg, args...)
 }
 
 // leafType returns the YANG base type of the leaf at names, or "" if unknown.
@@ -102,12 +130,10 @@ func (s *schema) leafType(module string, names []string) string {
 			return ty
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.warned["type "+module+":"+p] {
-		s.warned["type "+module+":"+p] = true
-		slog.Warn("Leaf type unknown; yangType conversions skip it", "module", module, "leaf", p)
+	if s.full.Load() {
+		return ""
 	}
+	s.warnOnce("type "+module+":"+p, "Leaf type unknown; yangType conversions skip it", "module", module, "leaf", p)
 	return ""
 }
 

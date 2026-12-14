@@ -59,7 +59,6 @@ More examples:
 |---|---|
 | [`examples/convert.yaml`](../examples/convert.yaml) | conversions for monitoring, reuse, sensitive values |
 | [`examples/faults.yaml`](../examples/faults.yaml) | error injection and filtering for client tests |
-| [`examples/admin/`](../examples/admin) | admin endpoint with the config API and a token file |
 | [`examples/containerlab/`](../examples/containerlab) | a proxy node in front of two SR Linux nodes on one shared port |
 | [`examples/chaining/`](../examples/chaining) | a front proxy with local devices and two remote sites through jumps |
 | [`deploy/kubernetes/`](../deploy/kubernetes) | kustomize manifests and a config |
@@ -71,9 +70,7 @@ gnmi-proxy -config proxy.yaml          # run (default config file: gnmi-proxy.ya
 gnmi-proxy -config proxy.yaml -v       # also log every rule hit, conversion and forwarded request
 gnmi-proxy -config proxy.yaml -check   # validate the config (YANG models included) and exit
 gnmi-proxy -config new.yaml -check -against proxy.yaml   # also list what a reload would change
-gnmi-proxy -config proxy.yaml -admin-write   # allow config pushes through the admin API
 gnmi-proxy -config proxy.yaml -jumps jumps.yaml   # reach devices through SSH/SOCKS5/HTTP CONNECT jumps
-gnmi-proxy -hash-token < ops.token     # print the hash for admin.tokenFile (token read from stdin)
 gnmi-proxy -version
 kill -HUP <pid>                        # reload now instead of within 3 seconds (Linux)
 ```
@@ -84,9 +81,7 @@ kill -HUP <pid>                        # reload now instead of within 3 seconds 
 | `-v` | debug log: rule hits, conversions, forwarded requests (paths only, never credentials) |
 | `-check` | load and validate, print a summary, exit 0 or 1 |
 | `-against FILE` | with `-check`: list the changes compared to FILE |
-| `-admin-write` | allow writes through the [config API](admin.md#config-api); off by default |
-| `-jumps FILE` | the [jumps file](chaining.md#jumps) (SSH, SOCKS5, HTTP CONNECT) for `dial.via`; the config API can't see or change it |
-| `-hash-token` | read a token (16 characters or more) from stdin and print `sha256:<hex>`, then exit |
+| `-jumps FILE` | the [jumps file](chaining.md#jumps) (SSH, SOCKS5, HTTP CONNECT) for `dial.via`, kept apart from the config |
 | `-version` | print the version and exit |
 
 The log goes to stderr as `key=value` text.

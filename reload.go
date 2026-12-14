@@ -8,30 +8,25 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 func warnf(msg string, args ...any) { slog.Warn(msg, args...) }
 
 // store holds the running config and reloads it when the file (or the TLS
-// and token files it names) changes, on SIGHUP, or when the config API
-// pushes one. A config is applied only if all of it compiles; otherwise the
+// and token files it names) changes, on SIGHUP, or on POST /reload. A config is applied only if all of it compiles; otherwise the
 // error is logged and the running one kept.
 type store struct {
 	path string
-	mu   sync.RWMutex
-	cur  *compiled
+	cur  atomic.Pointer[compiled] // read on every message: no lock
 
-	applyMu  sync.Mutex // one reload or push at a time
-	stamp    string
-	gen      int
-	loadedAt time.Time
-	lastErr  string
-	// keepHistory saves every applied config for rollback (config API write).
-	keepHistory bool
+	applyMu sync.Mutex // one reload at a time
+	stamp   string
+
+	gen      int       // generation of the running config; applyMu
+	loadedAt time.Time // when it was applied; applyMu
 	// apply is called after a new config replaced the old one.
 	apply func(old, cur *compiled)
 }
@@ -41,27 +36,17 @@ func newStore(path string) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &store{path: path, cur: c, stamp: fileStamp(path, c), gen: 1, loadedAt: time.Now()}
-	mGeneration.Set(1)
+	s := &store{path: path, stamp: fileStamp(path, c), gen: 1, loadedAt: time.Now()}
+	s.cur.Store(c)
+	mGeneration.Set(float64(s.gen))
 	mLoaded.Set(float64(s.loadedAt.Unix()))
 	return s, nil
 }
 
-func (s *store) current() *compiled {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.cur
-}
+func (s *store) current() *compiled { return s.cur.Load() }
 
 func (s *store) target(name string) *cTarget {
 	return s.current().targets[name]
-}
-
-// status returns the generation, when it was applied and the last error.
-func (s *store) status() (int, time.Time, string) {
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	return s.gen, s.loadedAt, s.lastErr
 }
 
 // fileStamp sums up the modification times and sizes of the config file and
@@ -72,7 +57,7 @@ func fileStamp(path string, c *compiled) string {
 		cfg := c.cfg
 		dir := filepath.Dir(path)
 		files = append(files, rel(dir, cfg.TLS.Cert), rel(dir, cfg.TLS.Key),
-			rel(dir, cfg.Admin.TLS.Cert), rel(dir, cfg.Admin.TLS.Key), rel(dir, cfg.Admin.ClientCA), rel(dir, cfg.Admin.TokenFile))
+			rel(dir, cfg.Admin.TLS.Cert), rel(dir, cfg.Admin.TLS.Key))
 		for _, hc := range cfg.TLS.Certs {
 			files = append(files, rel(dir, hc.Cert), rel(dir, hc.Key))
 		}
@@ -109,49 +94,43 @@ func (s *store) reload(force bool, source string) bool {
 		return false
 	}
 	s.stamp = stamp
+	before := fileStamp(s.path, nil) // the file alone, to spot a write during the load
 	c, err := load(s.path, old)
 	if err != nil {
-		s.lastErr = err.Error()
+		// watch the files the new config names too, so it is tried again
+		// when one that was missing (a new certificate, say) appears
+		if cfg, perr := parseConfig(s.path); perr == nil {
+			s.stamp = fileStamp(s.path, &compiled{cfg: cfg})
+		}
 		mReloads.WithLabelValues(source, "failed").Inc()
 		slog.Error("Config not reloaded, keeping the running one", "source", source, "error", err)
 		return false
 	}
 	s.swap(old, c, source)
+	if fileStamp(s.path, nil) != before {
+		s.stamp = "" // written while loading: load it again on the next check
+	}
 	return true
 }
 
-// push writes raw to the config file (temp file + rename) and applies c,
-// compiled from raw. The caller checked c.
-func (s *store) push(raw []byte, c *compiled, source string) ([]string, error) {
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if err := writeAtomic(s.path, raw); err != nil {
-		return nil, err
-	}
-	old := s.current()
-	changes := s.swap(old, c, source)
-	return changes, nil
-}
-
 // swap makes c the running config; applyMu is held.
-func (s *store) swap(old, c *compiled, source string) []string {
+func (s *store) swap(old, c *compiled, source string) {
 	s.stamp = fileStamp(s.path, c) // the new config may name other files
-	s.mu.Lock()
-	s.cur = c
-	s.mu.Unlock()
+	s.cur.Store(c)
 	// jumps that were replaced or removed: closed after the drain
 	for name, j := range old.jumps {
 		if c.jumps[name] != j {
 			go func() {
+				defer logPanic("close jump")
 				time.Sleep(c.drain)
 				j.close()
 			}()
 		}
 	}
 	s.gen++
+	gen := s.gen
 	s.loadedAt = time.Now()
-	s.lastErr = ""
-	mGeneration.Set(float64(s.gen))
+	mGeneration.Set(float64(gen))
 	mLoaded.Set(float64(s.loadedAt.Unix()))
 	mReloads.WithLabelValues(source, "ok").Inc()
 	changes := diffConfigs(old.cfg, c.cfg)
@@ -164,93 +143,29 @@ func (s *store) swap(old, c *compiled, source string) []string {
 	if len(changes) == 0 {
 		changes = []string{"no changes"}
 	}
-	slog.Info("Config reloaded", "path", s.path, "source", source, "generation", s.gen, "changes", changes)
-	if s.keepHistory {
-		if err := s.saveHistory(c); err != nil {
-			slog.Warn("Config history not saved", "error", err)
-		}
-	}
+	slog.Info("Config reloaded", "path", s.path, "source", source, "generation", gen, "changes", changes)
 	if s.apply != nil {
 		s.apply(old, c)
 	}
-	return changes
 }
 
-func writeAtomic(path string, raw []byte) error {
-	mode := os.FileMode(0o644)
-	if fi, err := os.Stat(path); err == nil {
-		mode = fi.Mode().Perm()
+// retry applies the running config again, so listeners whose address was
+// busy at the last apply get another chance without a change to the file.
+func (s *store) retry() {
+	defer logPanic("retry")
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.apply != nil {
+		c := s.current()
+		s.apply(c, c)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp.Name(), mode); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }
 
-// historyDir holds applied configs as <generation>.yaml.
-func (s *store) historyDir() string { return s.path + ".history" }
-
-func (s *store) saveHistory(c *compiled) error {
-	dir := s.historyDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%06d.yaml", s.gen)), c.raw, 0o600); err != nil {
-		return err
-	}
-	keep := 20
-	if c.admin != nil {
-		keep = c.admin.History
-	}
-	entries := s.historyList()
-	for i := 0; i < len(entries)-keep; i++ {
-		_ = os.Remove(filepath.Join(dir, fmt.Sprintf("%06d.yaml", entries[i].Generation)))
-	}
-	return nil
-}
-
-type historyEntry struct {
-	Generation int       `json:"generation"`
-	Saved      time.Time `json:"saved"`
-	Hash       string    `json:"hash"`
-}
-
-// historyList returns the saved configs, oldest first.
-func (s *store) historyList() []historyEntry {
-	files, _ := os.ReadDir(s.historyDir())
-	var out []historyEntry
-	for _, f := range files {
-		g, err := strconv.Atoi(strings.TrimSuffix(f.Name(), ".yaml"))
-		if err != nil || !strings.HasSuffix(f.Name(), ".yaml") {
-			continue
-		}
-		e := historyEntry{Generation: g}
-		if fi, err := f.Info(); err == nil {
-			e.Saved = fi.ModTime()
-		}
-		if raw, err := os.ReadFile(filepath.Join(s.historyDir(), f.Name())); err == nil {
-			e.Hash = rawHash(raw)
-		}
-		out = append(out, e)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Generation < out[j].Generation })
-	return out
-}
-
-func (s *store) historyRaw(gen int) ([]byte, error) {
-	return os.ReadFile(filepath.Join(s.historyDir(), fmt.Sprintf("%06d.yaml", gen)))
+// safeReload is reload for the watcher: a panic (say, in a YANG parser) is
+// logged and the running config kept.
+func (s *store) safeReload(force bool, source string) {
+	defer logPanic("reload")
+	s.reload(force, source)
 }
 
 // watch checks the files every interval and reloads on a change, or at once
@@ -261,10 +176,10 @@ func (s *store) watch(every time.Duration, hup <-chan os.Signal) {
 	for {
 		select {
 		case <-tick.C:
-			s.reload(false, "file")
+			s.safeReload(false, "file")
 		case <-hup:
 			slog.Info("Reload requested by signal")
-			s.reload(true, "signal")
+			s.safeReload(true, "signal")
 		}
 	}
 }

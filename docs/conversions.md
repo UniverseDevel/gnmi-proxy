@@ -60,18 +60,19 @@ Anchor regexes with `$` to avoid matching longer names
 |---|---|---|
 | `upper`, `lower`, `trim` | none | text |
 | `substr` | `{start, length}` or `{start, end}`; counts characters, negative counts from the end | text |
-| `replace` | `{from, to}`, every occurrence | text |
-| `regexReplace` | `{pattern, with}`; `with` may use `${1}` | text |
+| `replace` | `{from, to}`, every occurrence; fails if the result would pass 1 MiB (and is larger than the value) | text |
+| `regexReplace` | `{pattern, with}`; `with` may use `${1}`; the same 1 MiB limit | text |
 | `prepend`, `append` | a text | text |
 | `map` | a map name, or inline `{values, default, ignoreCase}` | the map's value, with its YAML type |
-| `scale` | `{multiply: n}` or `{divide: n}`; exact for big counters | number |
+| `scale` | `{multiply: n}` or `{divide: n}` (up to 400 characters, exponent up to ±400, like values); exact for big counters | number |
 | `toInt`, `toFloat` | none; `true`/`false` give 1/0 | number |
 | `toString`, `toBool` | none | text, boolean |
-| `format` | a Go template with `.value`, `.name`, `.path`, `.keys`, `.target`, `.vars` | text |
-| `{use: pipeline}` | a name from `pipelines` | whatever its steps give |
+| `format` | a Go template with `.value`, `.name`, `.path`, `.keys`, `.target`, `.vars` (`.path` and `.keys` with sensitive keys masked; `range` only over `.vars`/`.keys`, `print`/`printf` results up to 64 KiB, output at most 64 KiB) | text |
+| `{use: pipeline}` | a name from `pipelines`; a conversion has at most 1000 steps once these are expanded | whatever its steps give |
 
 Numbers in JSON IETF that arrive as strings (64-bit integers) are read as
-numbers by the number steps.
+numbers by the number steps. A number longer than 400 characters or with an
+exponent beyond ±400 is not converted (the step is skipped for that value).
 
 ## Maps
 

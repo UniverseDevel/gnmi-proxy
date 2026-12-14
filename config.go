@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -27,7 +26,7 @@ type Config struct {
 	// keeps serving open calls (Subscribe streams) before they are closed.
 	// A Go duration; default 10s.
 	DrainTimeout string `json:"drainTimeout"`
-	// Admin is the HTTP endpoint for health, metrics and the config API.
+	// Admin is the HTTP endpoint for health and metrics.
 	Admin AdminConfig `json:"admin"`
 	// Schema gives the YANG models used to find list keys (and leaf types)
 	// inside JSON values.
@@ -75,7 +74,8 @@ type Target struct {
 	Listen   string `json:"listen"`
 	Upstream string `json:"upstream"`
 	// UpstreamTLS: "skip-verify" (default: TLS without checking the
-	// certificate) or "insecure" (plaintext).
+	// certificate), "insecure" (plaintext) or "verify" (check it; CA and
+	// client certificate in dial). dial.tls says the same; set one of them.
 	UpstreamTLS string `json:"upstreamTLS"`
 	Profile     string `json:"profile"`
 	// Vars are available to respond and format templates as {{.vars.<key>}}.
@@ -148,8 +148,6 @@ type ErrorAction struct {
 // compiled is a validated Config, ready to use.
 type compiled struct {
 	cfg     *Config
-	raw     []byte // the file as loaded
-	hash    string // "sha256:<hex>" of raw
 	dir     string // directory of the config file
 	drain   time.Duration
 	cert    *tls.Certificate // nil: self-signed
@@ -176,7 +174,19 @@ type cTarget struct {
 	sens               *cSens
 	schema             *schema
 	dial               cDial
+	// responds holds each respond rule's answer for this target, rendered
+	// once at compile (it depends only on the target's name and vars)
+	responds  map[*cRule][]byte
+	masked    *lazyCounter
+	convCount map[*cConv][2]*lazyCounter // per conversion: skipped, applied
+	// needShow: a format step reads .path or .keys, so positions in replies
+	// need them even without debug logging
+	needShow bool
 }
+
+// lazyShow reports whether positions in a reply may leave out the masked
+// path and the keys (only debug logs and format steps read them).
+func (t *cTarget) lazyShow() bool { return !t.needShow && !debugOn() }
 
 type cRule struct {
 	Rule
@@ -193,12 +203,25 @@ func (r *cRule) matches(path, op string) bool {
 	if r.Match == "exact" {
 		return path == r.Path
 	}
-	return strings.HasPrefix(path, r.Path)
+	return pathHasPrefix(path, r.Path)
+}
+
+// pathHasPrefix reports whether path is pre or lies below it: "a/b" covers
+// "a/b", "a/b/c" and "a/b[k=v]", not "a/bc".
+func pathHasPrefix(path, pre string) bool {
+	if !strings.HasPrefix(path, pre) {
+		return false
+	}
+	if len(path) == len(pre) || strings.HasSuffix(pre, "/") || strings.HasSuffix(pre, "]") || strings.HasSuffix(pre, ":") {
+		return true
+	}
+	c := path[len(pre)]
+	return c == '/' || c == '['
 }
 
 // render executes a respond template for a target and checks it is JSON.
 func (r *cRule) render(t *cTarget) ([]byte, error) {
-	var b bytes.Buffer
+	var b capped
 	data := map[string]any{"target": t.Name, "vars": t.Vars}
 	if err := r.tmpl.Execute(&b, data); err != nil {
 		return nil, fmt.Errorf("rule %q: %w", r.Name, err)
@@ -234,11 +257,6 @@ func load(path string, prev *compiled) (*compiled, error) {
 	if err != nil {
 		return nil, err
 	}
-	return loadBytes(raw, path, prev)
-}
-
-// loadBytes compiles raw as if it were the file at path.
-func loadBytes(raw []byte, path string, prev *compiled) (*compiled, error) {
 	cfg, err := parseBytes(raw, path)
 	if err != nil {
 		return nil, err
@@ -247,12 +265,8 @@ func loadBytes(raw []byte, path string, prev *compiled) (*compiled, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.raw = raw
-	c.hash = rawHash(raw)
 	return c, nil
 }
-
-func rawHash(raw []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) }
 
 // rel resolves p relative to the config file's directory.
 func rel(dir, p string) string {
@@ -343,6 +357,8 @@ func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
 	if err := checkListens(cfg.Targets); err != nil {
 		return nil, err
 	}
+	// each profile is compiled once; its targets share the result
+	profiles := map[string]*cTarget{}
 	for _, t := range cfg.Targets {
 		if t.Name == "" || t.Listen == "" || t.Upstream == "" {
 			return nil, fmt.Errorf("target %q: name, listen and upstream are required", t.Name)
@@ -364,22 +380,44 @@ func compile(cfg *Config, dir string, prev *compiled) (*compiled, error) {
 			if !ok {
 				return nil, fmt.Errorf("target %q: unknown profile %q", t.Name, t.Profile)
 			}
-			if err := compileProfile(ct, p, l); err != nil {
-				return nil, fmt.Errorf("profile %q: %w", t.Profile, err)
+			pc, done := profiles[t.Profile]
+			if !done {
+				pc = &cTarget{schema: s}
+				if err := compileProfile(pc, p, l); err != nil {
+					return nil, fmt.Errorf("profile %q: %w", t.Profile, err)
+				}
+				profiles[t.Profile] = pc
 			}
+			ct.toDevice, ct.toClient, ct.rules, ct.convs, ct.sens = pc.toDevice, pc.toClient, pc.rules, pc.convs, pc.sens
 		}
-		// check respond templates render for this target
+		// render respond templates for this target once (and check them)
+		ct.responds = map[*cRule][]byte{}
 		for _, r := range ct.rules {
 			if r.tmpl != nil {
-				if _, err := r.render(ct); err != nil {
+				b, err := r.render(ct)
+				if err != nil {
 					return nil, fmt.Errorf("target %q: %w", t.Name, err)
 				}
+				ct.responds[r] = b
 			}
+		}
+		for _, cv := range ct.convs {
+			for _, st := range cv.steps {
+				ct.needShow = ct.needShow || st.op == "format"
+			}
+		}
+		ct.masked = newLazy(mMasked, t.Name)
+		ct.convCount = map[*cConv][2]*lazyCounter{}
+		for _, cv := range ct.convs {
+			ct.convCount[cv] = [2]*lazyCounter{newLazy(mConversions, t.Name, cv.Name, "skipped"), newLazy(mConversions, t.Name, cv.Name, "applied")}
 		}
 		c.targets[t.Name] = ct
 	}
 	// profiles no target uses are still checked, so -check catches them
 	for name, p := range cfg.Profiles {
+		if _, done := profiles[name]; done {
+			continue
+		}
 		if err := compileProfile(&cTarget{schema: s}, p, l); err != nil {
 			return nil, fmt.Errorf("profile %q: %w", name, err)
 		}
@@ -529,7 +567,7 @@ func compileRule(r Rule) (*cRule, error) {
 	actions := 0
 	if r.Respond != "" {
 		actions++
-		t, err := template.New(r.Name).Option("missingkey=error").Parse(r.Respond)
+		t, err := parseTemplate(r.Name, r.Respond, "error")
 		if err != nil {
 			return nil, fmt.Errorf("rule %q: %w", r.Name, err)
 		}

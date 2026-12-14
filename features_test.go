@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -285,19 +284,12 @@ func TestListenChecks(t *testing.T) {
 	}
 }
 
-// adminFixture runs the admin handler on a test server whose transport is
-// kind ("socket" or "plain") with tokens reader/writer.
-func adminFixture(t *testing.T, kind string, write bool, extra string) (*adminServer, *httptest.Server, string) {
-	t.Helper()
-	dir := t.TempDir()
-	tokens := fmt.Sprintf("# test tokens\nreader read %s\nwriter read,check,write %s\n", hashToken("reader-token-0123456789"), hashToken("writer-token-0123456789"))
-	if err := os.WriteFile(filepath.Join(dir, "tokens"), []byte(tokens), 0o600); err != nil {
-		t.Fatal(err)
-	}
+// The admin endpoint serves health and metrics only; the old config API
+// routes are gone.
+func TestAdmin(t *testing.T) {
 	up := startDevice(t, &fakeDevice{})
-	file := filepath.Join(dir, "proxy.yaml")
-	cfg := fmt.Sprintf("admin: {socket: %q, tokenFile: tokens, allowedUpstreams: [192.0.2.0/24]%s}\ntargets:\n  - {name: r1, listen: \"127.0.0.1:0\", upstream: %q, upstreamTLS: insecure}\n",
-		filepath.Join(dir, "admin.sock"), extra, up)
+	file := filepath.Join(t.TempDir(), "proxy.yaml")
+	cfg := fmt.Sprintf("targets:\n  - {name: r1, listen: \"127.0.0.1:0\", upstream: %q, upstreamTLS: insecure}\n", up)
 	if err := os.WriteFile(file, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -312,212 +304,42 @@ func adminFixture(t *testing.T, kind string, write bool, extra string) (*adminSe
 	if err := m.reconcile(s.current(), true); err != nil {
 		t.Fatal(err)
 	}
-	s.apply = func(_, c *compiled) { _ = m.reconcile(c, false) }
-	s.keepHistory = write
-	if err := s.saveHistory(s.current()); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { m.shutdown(time.Second) })
-	a := &adminServer{store: s, mgr: m, write: write}
-	srv := httptest.NewUnstartedServer(a.handler())
-	srv.Config.BaseContext = func(net.Listener) context.Context {
-		return context.WithValue(context.Background(), transportKey{}, kind)
-	}
-	srv.Start()
+	srv := httptest.NewServer((&adminServer{store: s, mgr: m}).handler())
 	t.Cleanup(srv.Close)
-	return a, srv, file
-}
-
-func call(t *testing.T, srv *httptest.Server, method, p, token string, body string, hdr ...string) (int, http.Header, string) {
-	t.Helper()
-	var r io.Reader
-	if body != "" {
-		r = strings.NewReader(body)
-	}
-	req, _ := http.NewRequest(method, srv.URL+p, r)
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	for i := 0; i+1 < len(hdr); i += 2 {
-		req.Header.Set(hdr[i], hdr[i+1])
-	}
-	res, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	b, _ := io.ReadAll(res.Body)
-	return res.StatusCode, res.Header, string(b)
-}
-
-func TestAdminAPI(t *testing.T) {
-	const reader, writer = "reader-token-0123456789", "writer-token-0123456789"
-	a, srv, file := adminFixture(t, "socket", true, "")
-
-	if code, _, _ := call(t, srv, "GET", "/healthz", "", ""); code != 200 {
-		t.Errorf("healthz: %d", code)
-	}
-	if code, _, _ := call(t, srv, "GET", "/readyz", "", ""); code != 200 {
-		t.Errorf("readyz: %d", code)
-	}
-	if code, _, _ := call(t, srv, "GET", "/metrics", "", ""); code != 200 {
-		t.Errorf("metrics: %d", code)
-	}
-	if code, _, _ := call(t, srv, "GET", "/config", "", ""); code != 401 {
-		t.Errorf("no token: %d, want 401", code)
-	}
-	if code, _, _ := call(t, srv, "GET", "/config", "wrong-token-0123456789", ""); code != 401 {
-		t.Errorf("wrong token: %d, want 401", code)
-	}
-	code, hdr, raw := call(t, srv, "GET", "/config", reader, "")
-	if code != 200 || !strings.Contains(raw, "targets:") {
-		t.Fatalf("read: %d %s", code, raw)
-	}
-	etag := hdr.Get("ETag")
-	if code, _, _ := call(t, srv, "GET", "/config?format=json", reader, ""); code != 200 {
-		t.Errorf("read json: %d", code)
-	}
-	if code, _, _ := call(t, srv, "PUT", "/config", reader, raw, "If-Match", etag); code != 403 {
-		t.Errorf("reader push: %d, want 403", code)
-	}
-	if code, _, _ := call(t, srv, "PUT", "/config", writer, raw); code != 428 {
-		t.Errorf("push without If-Match: %d, want 428", code)
-	}
-	if code, _, _ := call(t, srv, "PUT", "/config", writer, raw, "If-Match", `"stale"`); code != 412 {
-		t.Errorf("stale push: %d, want 412", code)
-	}
-	if code, _, _ := call(t, srv, "PUT", "/config", writer, "targets: [{name: r1", "If-Match", etag); code != 422 {
-		t.Errorf("broken push: %d, want 422", code)
-	}
-	if code, _, _ := call(t, srv, "PUT", "/config", writer, strings.Replace(raw, "tokenFile: tokens", "tokenFile: tokens, history: 3", 1), "If-Match", etag); code != 403 {
-		t.Errorf("admin change: %d, want 403", code)
-	}
-	moved := strings.Replace(raw, "upstreamTLS: insecure", "upstreamTLS: insecure, profile: p", 1) + "profiles: {p: {}}\n"
-	if code, _, body := call(t, srv, "POST", "/config/check", writer, moved); code != 200 || !strings.Contains(body, "profile") {
-		t.Errorf("check: %d %s", code, body)
-	}
-	if code, _, body := call(t, srv, "PUT", "/config", writer, moved, "If-Match", etag); code != 200 {
-		t.Fatalf("push: %d %s", code, body)
-	}
-	if b, _ := os.ReadFile(file); string(b) != moved {
-		t.Errorf("file not written")
-	}
-	if gen, _, _ := a.store.status(); gen != 2 {
-		t.Errorf("generation %d, want 2", gen)
-	}
-	foreign := strings.Replace(moved, a.store.current().targets["r1"].Upstream, "198.51.100.1:57400", 1)
-	_, hdr, _ = call(t, srv, "GET", "/config", reader, "")
-	if code, _, body := call(t, srv, "PUT", "/config", writer, foreign, "If-Match", hdr.Get("ETag")); code != 403 || !strings.Contains(body, "allowedUpstreams") {
-		t.Errorf("foreign upstream: %d %s", code, body)
-	}
-	if code, _, body := call(t, srv, "GET", "/config/history", reader, ""); code != 200 || !strings.Contains(body, `"generation":2`) {
-		t.Errorf("history: %d %s", code, body)
-	}
-	if code, _, body := call(t, srv, "POST", "/config/rollback?to=1", writer, ""); code != 200 {
-		t.Errorf("rollback: %d %s", code, body)
-	}
-	if b, _ := os.ReadFile(file); string(b) != raw {
-		t.Errorf("rollback did not restore the file")
-	}
-	if code, _, body := call(t, srv, "GET", "/status", reader, ""); code != 200 || !strings.Contains(body, `"generation":3`) {
-		t.Errorf("status: %d %s", code, body)
-	}
-	// confirm-or-revert
-	_, hdr, _ = call(t, srv, "GET", "/config", reader, "")
-	if code, _, body := call(t, srv, "PUT", "/config?confirm=5s", writer, moved, "If-Match", hdr.Get("ETag")); code != 200 {
-		t.Fatalf("push with confirm: %d %s", code, body)
-	}
-	if code, _, _ := call(t, srv, "PUT", "/config", writer, raw, "If-Match", a.store.current().hash); code != 409 {
-		t.Errorf("push while one waits: %d, want 409", code)
-	}
-	a.pushMu.Lock()
-	p := a.pending
-	a.pushMu.Unlock()
-	p.timer.Stop()
-	a.revert(p) // as if the time ran out
-	if b, _ := os.ReadFile(file); string(b) != raw {
-		t.Errorf("unconfirmed push not reverted")
+	for _, c := range []struct {
+		method, path string
+		want         int
+	}{
+		{"GET", "/healthz", 200}, {"GET", "/readyz", 200}, {"GET", "/metrics", 200},
+		{"GET", "/config", 404}, {"GET", "/status", 404}, {"POST", "/reload", 404}, {"PUT", "/config", 404},
+	} {
+		req, _ := http.NewRequest(c.method, srv.URL+c.path, nil)
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != c.want {
+			t.Errorf("%s %s: %d, want %d", c.method, c.path, res.StatusCode, c.want)
+		}
 	}
 }
 
-func TestAdminAPIGuards(t *testing.T) {
-	const writer = "writer-token-0123456789"
-	_, plain, _ := adminFixture(t, "plain", true, "")
-	if code, _, _ := call(t, plain, "GET", "/config", writer, ""); code != 403 {
-		t.Errorf("plain transport: %d, want 403", code)
-	}
-	if code, _, _ := call(t, plain, "GET", "/healthz", "", ""); code != 200 {
-		t.Errorf("plain healthz: %d", code)
-	}
-	a, ro, _ := adminFixture(t, "socket", false, "")
-	if code, _, body := call(t, ro, "PUT", "/config", writer, string(a.store.current().raw), "If-Match", a.store.current().hash); code != 403 || !strings.Contains(body, "-admin-write") {
-		t.Errorf("write off: %d %s", code, body)
-	}
-	for i := 0; i < 5; i++ {
-		call(t, ro, "GET", "/config", "bad-token-0123456789", "")
-	}
-	if code, _, _ := call(t, ro, "GET", "/config", writer, ""); code != 429 {
-		t.Errorf("after 5 failed logins: %d, want 429", code)
-	}
-}
-
-func TestAdminCompileErrors(t *testing.T) {
+func TestAdminConfig(t *testing.T) {
 	head := "targets: [{name: a, listen: x, upstream: y}]\n"
 	for name, cfg := range map[string]string{
-		"token without listen": "admin: {tokenFile: t}",
-		"clientCA without tls": "admin: {listen: \"127.0.0.1:1\", clientCA: ca.pem}",
-		"scopes without CA":    "admin: {listen: \"127.0.0.1:1\", clientScopes: {ops: [read]}}",
-		"bad allowedListen":    "admin: {listen: \"127.0.0.1:1\", allowedListen: \"9-1\"}",
-		"negative history":     "admin: {listen: \"127.0.0.1:1\", history: -1}",
-		"missing token file":   "admin: {listen: \"127.0.0.1:1\", tokenFile: /nonexistent/tokens}",
-		"bad allowed upstream": "admin: {listen: \"127.0.0.1:1\", allowedUpstreams: [\"a b\"]}",
-		"tls.certs for admin":  "admin: {listen: \"127.0.0.1:1\", tls: {certs: [{hosts: [a], cert: c, key: k}]}}",
+		"tls without listen":  "admin: {tls: {cert: c, key: k}}",
+		"tls.certs for admin": "admin: {listen: \"127.0.0.1:1\", tls: {certs: [{hosts: [a], cert: c, key: k}]}}",
 	} {
 		if _, err := compileText(t, head+cfg); err == nil {
 			t.Errorf("%s: compiled, want an error", name)
 		}
 	}
-	dir := t.TempDir()
-	for name, line := range map[string]string{
-		"bad scope": "ops admin " + hashToken("x"),
-		"bad hash":  "ops read sha256:1234",
-		"two parts": "ops read",
-	} {
-		f := filepath.Join(dir, "tokens")
-		_ = os.WriteFile(f, []byte(line+"\n"), 0o600)
-		if _, err := readTokens(f); err == nil {
-			t.Errorf("token file %s: read, want an error", name)
-		}
-	}
-}
-
-func TestPushLimits(t *testing.T) {
-	cur, err := compileText(t, `{admin: {socket: /tmp/x.sock, allowedUpstreams: [192.0.2.0/24, "*.example.com"], allowedListen: "57600-57699"}, targets: [{name: a, listen: ":57000", upstream: "203.0.113.5:57400"}]}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		cfg  string
-		want int
-	}{
-		{`{targets: [{name: a, listen: ":57000", upstream: "203.0.113.5:57400", profile: ""}]}`, 0},
-		{`{targets: [{name: a, listen: ":57000", upstream: "203.0.113.5:57400"}, {name: b, listen: ":57601", upstream: "192.0.2.7:57400"}]}`, 0},
-		{`{targets: [{name: b, listen: ":57601", upstream: "r1.example.com:57400"}]}`, 0},
-		{`{targets: [{name: b, listen: ":58000", upstream: "198.51.100.1:57400"}]}`, 2},
-		{`{targets: [{name: a, listen: ":57000", upstream: "203.0.113.6:57400"}]}`, 1},
-		{`{targets: [{name: a, listen: ":57000", upstream: "203.0.113.5:57400"}], schema: {dirs: [../yang]}}`, 1},
-	} {
-		next, err := compileText(t, `admin: {socket: /tmp/x.sock, allowedUpstreams: [192.0.2.0/24, "*.example.com"], allowedListen: "57600-57699"}`+"\n"+strings.TrimPrefix(strings.TrimSuffix(tc.cfg, "}"), "{")+"\n")
-		if err != nil {
-			// the schema dir does not exist; check the limits on the parsed config only
-			cfg := new(Config)
-			_ = yaml.Unmarshal([]byte(tc.cfg), cfg)
-			next = &compiled{cfg: cfg, targets: map[string]*cTarget{}}
-			cfg.Admin = cur.cfg.Admin
-		}
-		if got := pushRefusals(cur, next); len(got) != tc.want {
-			t.Errorf("%s: got %v, want %d refusals", tc.cfg, got, tc.want)
-		}
+	// settings of the old config API are accepted and ignored
+	c, err := compileText(t, head+"admin: {listen: \"127.0.0.1:1\", socket: /tmp/x.sock, tokenFile: /nonexistent, clientCA: ca.pem, clientScopes: {ops: [read]}, metricsAuth: true, allowedUpstreams: [192.0.2.0/24], allowedListen: \"57600\", history: 5}")
+	if err != nil || c.admin == nil || c.admin.Listen != "127.0.0.1:1" {
+		t.Errorf("old admin settings: %v", err)
 	}
 }
 

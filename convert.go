@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"math/big"
@@ -11,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"text/template"
 
 	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
 	"google.golang.org/protobuf/proto"
@@ -100,7 +100,15 @@ type lib struct {
 	pipelines map[string][]Step
 	used      map[string]bool // "map:x", "pathset:x", "pipeline:x"
 	schema    *schema
+
+	// each named set and pipeline is compiled once: one used twice by the
+	// next, and that one twice by the next, would otherwise grow as 2^n
+	setCache  map[string][]*regexp.Regexp
+	pipeCache map[string][]step
 }
+
+// maxSteps caps the steps of one conversion after {use} is expanded.
+const maxSteps = 1000
 
 // regexes compiles patterns, expanding {use} (nested sets allowed, loops not).
 func (l *lib) regexes(ps Patterns, seen map[string]bool) ([]*regexp.Regexp, error) {
@@ -125,17 +133,37 @@ func (l *lib) regexes(ps Patterns, seen map[string]bool) ([]*regexp.Regexp, erro
 			return nil, fmt.Errorf("pathSet %q uses itself", p.Use)
 		}
 		l.used["pathset:"+p.Use] = true
-		next := map[string]bool{p.Use: true}
-		for k := range seen {
-			next[k] = true
-		}
-		res, err := l.regexes(set, next)
-		if err != nil {
-			return nil, err
+		res, ok := l.setCache[p.Use]
+		if !ok {
+			next := map[string]bool{p.Use: true}
+			for k := range seen {
+				next[k] = true
+			}
+			var err error
+			if res, err = l.regexes(set, next); err != nil {
+				return nil, err
+			}
+			if l.setCache == nil {
+				l.setCache = map[string][]*regexp.Regexp{}
+			}
+			l.setCache[p.Use] = res
 		}
 		out = append(out, res...)
 	}
-	return out, nil
+	return uniqueRegexes(out), nil
+}
+
+// uniqueRegexes drops repeats (a set used twice): a match is a match.
+func uniqueRegexes(res []*regexp.Regexp) []*regexp.Regexp {
+	seen := make(map[*regexp.Regexp]bool, len(res))
+	out := res[:0:0]
+	for _, re := range res {
+		if !seen[re] {
+			seen[re] = true
+			out = append(out, re)
+		}
+	}
+	return out
 }
 
 // steps compiles a step list, expanding {use: pipeline} inline.
@@ -162,13 +190,26 @@ func (l *lib) steps(ss []Step, seen map[string]bool) ([]step, error) {
 			return nil, fmt.Errorf("pipeline %q uses itself", name)
 		}
 		l.used["pipeline:"+name] = true
-		next := map[string]bool{name: true}
-		for k := range seen {
-			next[k] = true
+		res, ok := l.pipeCache[name]
+		if !ok {
+			next := map[string]bool{name: true}
+			for k := range seen {
+				next[k] = true
+			}
+			var err error
+			if res, err = l.steps(pl, next); err != nil {
+				if strings.HasPrefix(err.Error(), "pipeline ") {
+					return nil, err // the innermost pipeline names itself
+				}
+				return nil, fmt.Errorf("pipeline %q: %w", name, err)
+			}
+			if l.pipeCache == nil {
+				l.pipeCache = map[string][]step{}
+			}
+			l.pipeCache[name] = res
 		}
-		res, err := l.steps(pl, next)
-		if err != nil {
-			return nil, fmt.Errorf("pipeline %q: %w", name, err)
+		if len(out)+len(res) > maxSteps {
+			return nil, fmt.Errorf("over %d steps once pipelines are expanded", maxSteps)
 		}
 		out = append(out, res...)
 	}
@@ -239,6 +280,29 @@ type cConv struct {
 	asPre, asSuf   string
 	asPattern      bool
 	cast           *step
+}
+
+// count counts a conversion run for t (the counters are per target; the
+// conversion is shared by the targets of its profile).
+func (c *cConv) count(t *cTarget, ok bool) {
+	i := 0
+	if ok {
+		i = 1
+	}
+	if ctr, found := t.convCount[c]; found {
+		ctr[i].Inc()
+		return
+	}
+	mConversions.WithLabelValues(t.Name, c.Name, [2]string{"skipped", "applied"}[i]).Inc()
+}
+
+// countMasked counts a masked value for t.
+func (t *cTarget) countMasked() {
+	if t.masked != nil {
+		t.masked.Inc()
+		return
+	}
+	mMasked.WithLabelValues(t.Name).Inc()
 }
 
 // env is what a step knows about the leaf it converts: its target and
@@ -371,6 +435,22 @@ func textStep(op string, f func(string) string) step {
 	return step{op: op, fwd: func(v any, _ *env) (any, error) { return f(text(v)), nil }, revErr: "changes text"}
 }
 
+// maxText caps what replace and regexReplace may grow a value to: each
+// match can add the replacement, so one step could otherwise multiply a
+// large device value many times over.
+const maxText = 1 << 20
+
+// grownStep is a text step whose output size is known before it is built.
+func grownStep(op string, size func(string) int, f func(string) string) step {
+	return step{op: op, revErr: "changes text", fwd: func(v any, _ *env) (any, error) {
+		str := text(v)
+		if n := size(str); n > maxText && n > len(str) {
+			return nil, fmt.Errorf("the result would be %d bytes, over %d", n, maxText)
+		}
+		return f(str), nil
+	}}
+}
+
 func ratOf(v any) (*big.Rat, error) {
 	if b, ok := v.(bool); ok {
 		if b {
@@ -378,7 +458,21 @@ func ratOf(v any) (*big.Rat, error) {
 		}
 		return new(big.Rat), nil
 	}
-	r, ok := new(big.Rat).SetString(strings.TrimSpace(text(v)))
+	s := strings.TrimSpace(text(v))
+	// big.Rat would compute 10^exponent: keep numbers to a sane size
+	if len(s) > 400 {
+		return nil, fmt.Errorf("number too long (%d characters)", len(s))
+	}
+	exp := "eE"
+	if u := strings.ToLower(strings.TrimLeft(s, "+-")); strings.HasPrefix(u, "0x") {
+		exp = "pP" // hex digits include e; a hex number's exponent is p
+	}
+	if i := strings.IndexAny(s, exp); i >= 0 {
+		if e, err := strconv.Atoi(strings.TrimPrefix(s[i+1:], "+")); err != nil || e > 400 || e < -400 {
+			return nil, fmt.Errorf("%q: exponent out of range (at most ±400)", s)
+		}
+	}
+	r, ok := new(big.Rat).SetString(s)
 	if !ok {
 		return nil, fmt.Errorf("%q is not a number", text(v))
 	}
@@ -479,7 +573,9 @@ func compileStep(s Step, l *lib) (step, error) {
 		if a.From == "" {
 			return step{}, fmt.Errorf("step replace: from is required")
 		}
-		return textStep("replace", func(str string) string { return strings.ReplaceAll(str, a.From, a.To) }), nil
+		return grownStep("replace",
+			func(str string) int { return len(str) + strings.Count(str, a.From)*(len(a.To)-len(a.From)) },
+			func(str string) string { return strings.ReplaceAll(str, a.From, a.To) }), nil
 
 	case "regexReplace":
 		var a struct {
@@ -493,7 +589,21 @@ func compileStep(s Step, l *lib) (step, error) {
 		if err != nil || a.Pattern == "" {
 			return step{}, fmt.Errorf("step regexReplace: bad pattern %q: %v", a.Pattern, err)
 		}
-		return textStep("regexReplace", func(str string) string { return re.ReplaceAllString(str, a.With) }), nil
+		// one pass, stopped as soon as the result passes maxText
+		return step{op: "regexReplace", revErr: "changes text", fwd: func(v any, _ *env) (any, error) {
+			str := text(v)
+			var out []byte
+			last := 0
+			for _, m := range re.FindAllStringSubmatchIndex(str, -1) {
+				out = append(out, str[last:m[0]]...)
+				out = re.ExpandString(out, a.With, str, m)
+				last = m[1]
+				if len(out) > maxText && len(out) > len(str) {
+					return nil, fmt.Errorf("the result would pass %d bytes", maxText)
+				}
+			}
+			return string(append(out, str[last:]...)), nil
+		}}, nil
 
 	case "prepend", "append":
 		var a string
@@ -568,8 +678,8 @@ func compileStep(s Step, l *lib) (step, error) {
 		if (a.Multiply == "") == (a.Divide == "") {
 			return step{}, fmt.Errorf("step scale: set multiply or divide")
 		}
-		f, ok := new(big.Rat).SetString(string(a.Multiply + a.Divide))
-		if !ok || f.Sign() == 0 {
+		f, err := ratOf(string(a.Multiply + a.Divide)) // the same size limits as values
+		if err != nil || f.Sign() == 0 {
 			return step{}, fmt.Errorf("step scale: factor must be a number other than 0")
 		}
 		if a.Divide != "" {
@@ -600,13 +710,13 @@ func compileStep(s Step, l *lib) (step, error) {
 		if err := decodeArg(s, &a); err != nil {
 			return step{}, err
 		}
-		tm, err := template.New("format").Option("missingkey=zero").Parse(a)
+		tm, err := parseTemplate("format", a, "zero")
 		if err != nil {
 			return step{}, fmt.Errorf("step format: %w", err)
 		}
 		return step{op: "format", revErr: "is a template", fwd: func(v any, e *env) (any, error) {
-			var b bytes.Buffer
-			data := map[string]any{"value": text(v), "target": e.t.Name, "vars": e.t.Vars, "path": e.path, "name": e.name, "keys": e.keys}
+			var b capped
+			data := map[string]any{"value": text(v), "target": e.t.Name, "vars": e.t.Vars, "path": e.show, "name": e.name, "keys": e.keys}
 			if err := tm.Execute(&b, data); err != nil {
 				return nil, err
 			}
@@ -768,34 +878,41 @@ func (t *cTarget) convertLeaf(e *env, v any) (any, bool, []extra) {
 	if t.sens.matches(e.path) {
 		out := t.sens.maskValue(v)
 		if out != v {
-			mMasked.WithLabelValues(t.Name).Inc()
+			t.countMasked()
 		}
 		return out, out != v, nil
 	}
 	changed := false
 	var extras []extra
+	debug := debugOn()
 	for _, c := range t.convs {
 		if !c.selects(e.pos) || (c.value != nil && !c.value.MatchString(text(v))) {
 			continue
 		}
 		out, err := c.run(v, e)
 		if err != nil {
-			slog.Debug("Conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.show, "value", text(v), "error", err)
-			mConversions.WithLabelValues(t.Name, c.Name, "skipped").Inc()
+			if debug {
+				slog.Debug("Conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.show, "value", text(v), "error", err)
+			}
+			c.count(t, false)
 			continue
 		}
-		mConversions.WithLabelValues(t.Name, c.Name, "applied").Inc()
+		c.count(t, true)
 		if c.As != "" {
 			name := c.siblingName(e.name)
 			if t.sens.matches(e.renamed(name).path) {
 				slog.Debug("Converted copy skipped: its path is sensitive", "target", t.Name, "conversion", c.Name, "path", e.show)
 				continue
 			}
-			slog.Debug("Converted", "target", t.Name, "conversion", c.Name, "path", e.show, "copy", name, "from", text(v), "to", text(out))
+			if debug {
+				slog.Debug("Converted", "target", t.Name, "conversion", c.Name, "path", e.show, "copy", name, "from", text(v), "to", text(out))
+			}
 			extras = append(extras, extra{name, out})
 			continue
 		}
-		slog.Debug("Converted", "target", t.Name, "conversion", c.Name, "path", e.show, "from", text(v), "to", text(out))
+		if debug {
+			slog.Debug("Converted", "target", t.Name, "conversion", c.Name, "path", e.show, "from", text(v), "to", text(out))
+		}
 		v, changed = out, true
 	}
 	return v, changed, extras
@@ -805,6 +922,13 @@ func (t *cTarget) convertLeaf(e *env, v any) (any, bool, []extra) {
 // the value, the leaf name to send (the original one for a converted copy)
 // and whether anything changed.
 func (t *cTarget) reverseLeaf(e *env, v any) (any, string, bool) {
+	sensAt := t.sens.matches(e.path)
+	logv := func(x any) string {
+		if sensAt {
+			return t.sens.mask
+		}
+		return text(x)
+	}
 	for i := len(t.convs) - 1; i >= 0; i-- {
 		c := t.convs[i]
 		if !c.Reverse || c.As == "" {
@@ -814,12 +938,18 @@ func (t *cTarget) reverseLeaf(e *env, v any) (any, string, bool) {
 		if !ok || !c.selects(e.renamed(orig)) {
 			continue
 		}
+		// a copy's value is the original leaf's: mask it if that one is
+		sensAt = sensAt || t.sens.matches(e.renamed(orig).path)
 		out, err := c.runReverse(v, e)
 		if err != nil {
-			slog.Debug("Reverse conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.show, "value", text(v), "error", err)
+			if debugOn() {
+				slog.Debug("Reverse conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.show, "value", logv(v), "error", err)
+			}
 			return v, e.name, false
 		}
-		slog.Debug("Converted back", "target", t.Name, "conversion", c.Name, "path", e.show, "leaf", orig, "from", text(v), "to", text(out))
+		if debugOn() {
+			slog.Debug("Converted back", "target", t.Name, "conversion", c.Name, "path", e.show, "leaf", orig, "from", logv(v), "to", logv(out))
+		}
 		return out, orig, true
 	}
 	changed := false
@@ -830,10 +960,14 @@ func (t *cTarget) reverseLeaf(e *env, v any) (any, string, bool) {
 		}
 		out, err := c.runReverse(v, e)
 		if err != nil {
-			slog.Debug("Reverse conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.show, "value", text(v), "error", err)
+			if debugOn() {
+				slog.Debug("Reverse conversion skipped", "target", t.Name, "conversion", c.Name, "path", e.show, "value", logv(v), "error", err)
+			}
 			continue
 		}
-		slog.Debug("Converted back", "target", t.Name, "conversion", c.Name, "path", e.show, "from", text(v), "to", text(out))
+		if debugOn() {
+			slog.Debug("Converted back", "target", t.Name, "conversion", c.Name, "path", e.show, "from", logv(v), "to", logv(out))
+		}
 		v, changed = out, true
 	}
 	return v, e.name, changed
@@ -859,6 +993,9 @@ type pos struct {
 	name   string
 	module string
 	sens   *cSens
+	// lazy: show and keys are not kept up below this position (see
+	// cTarget.lazyShow); path, names and name always are
+	lazy bool
 }
 
 func stripPrefix(s string) string {
@@ -876,21 +1013,37 @@ func prefixOf(s string) string {
 }
 
 func posOf(prefix, p *gnmipb.Path, sens *cSens) pos {
-	at := pos{path: pathString(prefix, p), keys: map[string]string{}, module: p.GetOrigin(), sens: sens}
+	mpre, mp := prefix, p
+	if sens != nil {
+		mpre, _ = sens.maskPath(nil, prefix)
+		mp, _ = sens.maskPath(prefix, p)
+	}
+	return posMasked(prefix, p, mpre, mp, sens, false)
+}
+
+// posMasked is posOf for a caller that already masked prefix and p.
+// With lazy, show is the update's path only, and children build none.
+func posMasked(prefix, p, mpre, mp *gnmipb.Path, sens *cSens, lazy bool) pos {
+	at := pos{path: leafPath(prefix, p), module: p.GetOrigin(), sens: sens, lazy: lazy}
+	if !lazy {
+		at.keys = map[string]string{}
+	}
 	if at.module == "" {
 		at.module = prefix.GetOrigin()
 	}
-	mpre, _ := sens.maskPath(nil, prefix)
-	mp, _ := sens.maskPath(prefix, p)
 	at.show = pathString(mpre, mp)
-	elems := append(append([]*gnmipb.PathElem{}, mpre.GetElem()...), mp.GetElem()...)
+	elems := make([]*gnmipb.PathElem, 0, len(mpre.GetElem())+len(mp.GetElem()))
+	elems = append(append(elems, mpre.GetElem()...), mp.GetElem()...)
+	at.names = make([]string, 0, len(elems))
 	for i, e := range elems {
 		if i == 0 && at.module == "" {
 			at.module = strings.TrimSuffix(prefixOf(e.GetName()), ":")
 		}
 		at.names = append(at.names, stripPrefix(e.GetName()))
-		for k, v := range e.GetKey() {
-			at.keys[k] = v
+		if !lazy {
+			for k, v := range e.GetKey() {
+				at.keys[k] = v
+			}
 		}
 	}
 	if len(at.names) > 0 {
@@ -901,7 +1054,10 @@ func posOf(prefix, p *gnmipb.Path, sens *cSens) pos {
 
 func (at pos) child(name string) pos {
 	c := at
-	c.path, c.show, c.name = at.path+"/"+name, at.show+"/"+name, name
+	c.path, c.name, c.show = at.path+"/"+name, name, ""
+	if !at.lazy {
+		c.show = at.show + "/" + name
+	}
 	c.names = append(append([]string{}, at.names...), name)
 	return c
 }
@@ -910,7 +1066,10 @@ func (at pos) child(name string) pos {
 func (at pos) renamed(name string) pos {
 	r := at
 	r.path = strings.TrimSuffix(at.path, at.name) + name
-	r.show = strings.TrimSuffix(at.show, at.name) + name
+	r.show = ""
+	if !at.lazy {
+		r.show = strings.TrimSuffix(at.show, at.name) + name
+	}
 	r.name = name
 	if n := len(at.names); n > 0 {
 		r.names = append(append([]string{}, at.names[:n-1]...), name)
@@ -923,9 +1082,15 @@ func (at pos) entry(item map[string]any, keyNames []string) pos {
 	if len(keyNames) == 0 {
 		return at
 	}
-	sorted := append([]string{}, keyNames...)
-	sort.Strings(sorted)
-	vals := map[string]string{}
+	sorted := keyNames
+	if !sort.StringsAreSorted(sorted) {
+		sorted = append([]string{}, keyNames...)
+		sort.Strings(sorted)
+	}
+	var vals map[string]string
+	if !at.lazy {
+		vals = map[string]string{}
+	}
 	var b strings.Builder
 	for _, k := range sorted {
 		v, ok := item[k]
@@ -940,11 +1105,17 @@ func (at pos) entry(item map[string]any, keyNames []string) pos {
 		if !ok || v == nil {
 			continue
 		}
-		vals[k] = text(v)
-		b.WriteString("[" + k + "=" + text(v) + "]")
+		tv := text(v)
+		if vals != nil {
+			vals[k] = tv
+		}
+		b.WriteString("[" + k + "=" + tv + "]")
 	}
 	e := at
 	e.path += b.String()
+	if at.lazy {
+		return e
+	}
 	e.keys = map[string]string{}
 	for k, v := range at.keys {
 		e.keys[k] = v
@@ -981,10 +1152,16 @@ func (w *jwalk) env(at pos) *env {
 func (w *jwalk) value(v any, at pos) (any, []extra, string) {
 	switch x := v.(type) {
 	case map[string]any:
+		if w.maskWhole(at) {
+			return w.t.sens.mask, nil, at.name
+		}
 		w.obj(x, at)
 		return x, nil, at.name
 	case []any:
 		if isObjList(x) {
+			if w.maskWhole(at) {
+				return w.t.sens.mask, nil, at.name
+			}
 			w.entries(x, at)
 			return x, nil, at.name
 		}
@@ -994,6 +1171,19 @@ func (w *jwalk) value(v any, at pos) (any, []extra, string) {
 		return v, nil, at.name
 	}
 	return w.leaf(v, at)
+}
+
+// maskWhole reports (and counts) a container, list or list entry that a
+// sensitive pattern names: all of it is masked, not just the leaves whose
+// own paths match.
+func (w *jwalk) maskWhole(at pos) bool {
+	s := w.t.sens
+	if w.reverse || s == nil || !s.matches(at.path) {
+		return false
+	}
+	w.changed = true
+	w.t.countMasked()
+	return true
 }
 
 func isObjList(x []any) bool {
@@ -1024,6 +1214,13 @@ func (w *jwalk) leafList(x []any, at pos) ([]any, []extra, string) {
 		if item == nil {
 			continue
 		}
+		switch item.(type) {
+		case map[string]any, []any:
+			// not valid YANG (a list in a leaf-list), but walked all the same
+			out, _, _ := w.value(item, at)
+			x[i] = out
+			continue
+		}
 		out, extras, n := w.leaf(item, at)
 		x[i] = out
 		name = n
@@ -1043,16 +1240,33 @@ func (w *jwalk) leafList(x []any, at pos) ([]any, []extra, string) {
 
 func (w *jwalk) entries(x []any, at pos) {
 	keys := w.t.schema.listKeys(at.module, at.names)
-	for _, item := range x {
-		if m, ok := item.(map[string]any); ok {
-			w.obj(m, at.entry(m, keys))
+	for i, item := range x {
+		switch v := item.(type) {
+		case map[string]any:
+			e := at.entry(v, keys)
+			if w.maskWhole(e) {
+				x[i] = w.t.sens.mask
+				continue
+			}
+			w.obj(v, e)
+		case nil:
+		default:
+			// not valid YANG (a list mixing entries with other values), but
+			// a device may send it: those values are walked as leaves there
+			out, _, _ := w.value(v, at)
+			x[i] = out
 		}
 	}
 }
 
 func (w *jwalk) obj(m map[string]any, at pos) {
 	var adds []extra
-	for _, k := range sortedKeys(m) {
+	// a snapshot of the keys: place may rename members while this walks
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	for _, k := range keys {
 		name := stripPrefix(k)
 		child := at.child(name)
 		if at.module == "" && prefixOf(k) != "" {
@@ -1060,9 +1274,17 @@ func (w *jwalk) obj(m map[string]any, at pos) {
 		}
 		switch x := m[k].(type) {
 		case map[string]any:
+			if w.maskWhole(child) {
+				m[k] = w.t.sens.mask
+				continue
+			}
 			w.obj(x, child)
 		case []any:
 			if isObjList(x) {
+				if w.maskWhole(child) {
+					m[k] = w.t.sens.mask
+					continue
+				}
 				w.entries(x, child)
 				continue
 			}
@@ -1091,6 +1313,16 @@ func (w *jwalk) place(m map[string]any, k, name string, v any) {
 	m[k] = v
 }
 
+// decodeJSON decodes exactly one JSON value: data after it (a second
+// document, garbage) is an error, so it can't slip past masking unread.
+// maxJSONDepth caps how deeply a JSON value may nest: walking one costs
+// memory with the square of its depth (each level knows the path to it),
+// and the decoder alone would accept 10000 levels. YANG data is far
+// shallower.
+const maxJSONDepth = 100
+
+var errTooDeep = fmt.Errorf("JSON nested deeper than %d levels", maxJSONDepth)
+
 func decodeJSON(b []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
@@ -1098,7 +1330,35 @@ func decodeJSON(b []byte) (any, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("data after the JSON value")
+	}
+	if tooDeep(v, 0) {
+		return nil, errTooDeep
+	}
 	return v, nil
+}
+
+// tooDeep reports whether v nests more than maxJSONDepth levels below depth.
+func tooDeep(v any, depth int) bool {
+	if depth > maxJSONDepth {
+		return true
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		for _, c := range x {
+			if tooDeep(c, depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, c := range x {
+			if tooDeep(c, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func encodeJSON(v any) ([]byte, error) {
@@ -1175,7 +1435,13 @@ func (t *cTarget) convertValue(at pos, val *gnmipb.TypedValue, reverse bool) (*g
 	if b, ok := jsonBytes(val); ok {
 		v, err := decodeJSON(b)
 		if err != nil {
-			slog.Debug("Conversion could not parse a JSON value", "target", t.Name, "path", at.path, "error", err)
+			if !reverse && t.sens != nil {
+				// can't see inside it, so can't tell what is sensitive
+				slog.Warn("Masked a JSON value that could not be parsed", "target", t.Name, "path", at.show, "error", err)
+				t.countMasked()
+				return withJSON(val, []byte(strconv.Quote(t.sens.mask))), nil, at.name, true
+			}
+			slog.Debug("Conversion could not parse a JSON value", "target", t.Name, "path", at.show, "error", err)
 			return val, nil, at.name, false
 		}
 		out, extras, name := w.value(v, at)
@@ -1195,12 +1461,15 @@ func (t *cTarget) convertValue(at pos, val *gnmipb.TypedValue, reverse bool) (*g
 		}
 		return withJSON(val, nb), ex, name, true
 	}
+	if t.sens != nil && isOpaque(val) {
+		return t.maskOpaque(at, val, reverse)
+	}
 	if ll := val.GetLeaflistVal(); ll != nil {
 		var items []any
 		for _, e := range ll.GetElement() {
 			v, ok := typedToAny(e)
-			if !ok {
-				return val, nil, at.name, false
+			if !ok || (t.sens != nil && isOpaque(e)) {
+				return t.maskOpaque(at, val, reverse)
 			}
 			items = append(items, v)
 		}
@@ -1223,7 +1492,7 @@ func (t *cTarget) convertValue(at pos, val *gnmipb.TypedValue, reverse bool) (*g
 	}
 	v, ok := typedToAny(val)
 	if !ok {
-		return val, nil, at.name, false
+		return t.maskOpaque(at, val, reverse)
 	}
 	out, extras, name := w.leaf(v, at)
 	if !w.changed {
@@ -1236,36 +1505,116 @@ func (t *cTarget) convertValue(at pos, val *gnmipb.TypedValue, reverse bool) (*g
 	return anyToTyped(out, val), ex, name, true
 }
 
+// maskOpaque handles a value conversions can't read (bytes, decimal, any,
+// proto, a leaf-list holding such): it fails closed. At a sensitive path it
+// becomes the mask; an any or proto value can hold anything, so with
+// sensitive paths set it is masked wherever it is.
+func (t *cTarget) maskOpaque(at pos, val *gnmipb.TypedValue, reverse bool) (*gnmipb.TypedValue, []extra, string, bool) {
+	if reverse || t.sens == nil {
+		return val, nil, at.name, false
+	}
+	opaque := isOpaque(val)
+	for _, e := range val.GetLeaflistVal().GetElement() {
+		// a leaf-list may hold anything too; JSON in it isn't walked
+		if _, isJSON := jsonBytes(e); isJSON || isOpaque(e) {
+			opaque = true
+		}
+	}
+	if !opaque && !t.sens.matches(at.path) {
+		return val, nil, at.name, false
+	}
+	t.countMasked()
+	return t.sens.maskTyped(), nil, at.name, true
+}
+
+// isOpaque: values masking can't look into. ascii is a text blob (ASCII
+// encoding, CLI output), not one leaf.
+func isOpaque(v *gnmipb.TypedValue) bool {
+	switch v.GetValue().(type) {
+	case *gnmipb.TypedValue_AnyVal, *gnmipb.TypedValue_ProtoBytes, *gnmipb.TypedValue_AsciiVal:
+		return true
+	}
+	return false
+}
+
+// maskTyped is the mask as a value.
+func (s *cSens) maskTyped() *gnmipb.TypedValue {
+	return &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: s.mask}}
+}
+
 // convertNotification applies masking and conversions to a reply or a
 // Subscribe update (client view).
 func (t *cTarget) convertNotification(n *gnmipb.Notification) *gnmipb.Notification {
+	return t.convertNotificationState(n, nil)
+}
+
+// convertNotificationState is convertNotification with the masked-entry
+// numbering of a stream (nil: for this notification only).
+func (t *cTarget) convertNotificationState(n *gnmipb.Notification, st *maskState) *gnmipb.Notification {
 	if n == nil || (len(t.convs) == 0 && t.sens == nil) {
 		return n
 	}
+	// element paths, or fields this proxy doesn't know (an alias from an
+	// older gNMI version): the leaf paths are unknown, fail closed
+	if t.sens != nil && (notifUsesElement(n) || len(n.ProtoReflect().GetUnknown()) > 0) {
+		return t.maskAll(n)
+	}
+	if st == nil {
+		st = newMaskState()
+	}
 	prefix := n.GetPrefix()
 	mprefix, changed := t.sens.maskPath(nil, prefix)
-	seen := map[string]string{} // masked path -> original, to keep masked entries apart
+	if changed {
+		// entries masked in the prefix are numbered like those in paths
+		mprefix = t.sens.dedupe(st, nil, nil, prefix, mprefix)
+	}
 	var ups []*gnmipb.Update
 	for _, u := range n.GetUpdate() {
-		val, extras, _, ch := t.convertValue(posOf(prefix, u.GetPath(), t.sens), u.GetVal(), false)
-		mpath, kch := t.sens.maskPath(prefix, u.GetPath())
-		if kch {
-			mpath = t.sens.dedupe(seen, mprefix, prefix, u.GetPath(), mpath)
+		mpath, kch, above := t.sens.maskPathAbove(prefix, u.GetPath())
+		var val *gnmipb.TypedValue
+		var extras []extra
+		var ch bool
+		if above {
+			// below a sensitive container, list or entry: the whole value
+			// (a leaf of it sent on its own, or a subtree) is masked
+			if val, ch = t.sens.maskWhole(u.GetVal()); ch {
+				t.countMasked()
+			}
+		} else {
+			val, extras, _, ch = t.convertValue(posMasked(prefix, u.GetPath(), mprefix, mpath, t.sens, t.lazyShow()), u.GetVal(), false)
 		}
-		if !ch && !kch {
+		if kch {
+			mpath = t.sens.dedupe(st, mprefix, prefix, u.GetPath(), mpath)
+		}
+		dropValue := false
+		if t.sens != nil && u.GetValue() != nil {
+			// the deprecated Value field: opaque bytes, fail closed
+			if u.GetVal() == nil {
+				val, ch = t.sens.maskTyped(), true
+				t.countMasked()
+			} else {
+				dropValue = true // Val says it; Value is not passed on
+			}
+		}
+		if !ch && !kch && !dropValue {
 			ups = append(ups, u)
 			continue
 		}
 		changed = true
-		nu := proto.Clone(u).(*gnmipb.Update)
-		nu.Path = mpath
+		// shallow: only Path and Val change, the rest is shared
+		nu := &gnmipb.Update{Path: mpath, Val: u.GetVal(), Value: u.GetValue(), Duplicates: u.GetDuplicates()}
 		if ch {
 			nu.Val = val
+		}
+		if ch || dropValue {
+			nu.Value = nil
 		}
 		ups = append(ups, nu)
 		for _, e := range extras {
 			if len(mpath.GetElem()) == 0 {
-				slog.Debug("Converted copy skipped: the leaf is in the prefix", "target", t.Name, "path", pathString(mprefix, mpath))
+				if debugOn() {
+					slog.Debug("Converted copy skipped: the leaf is in the prefix", "target", t.Name, "path", pathString(mprefix, mpath))
+				}
 				continue
 			}
 			last := mpath.GetElem()[len(mpath.GetElem())-1].GetName()
@@ -1276,14 +1625,14 @@ func (t *cTarget) convertNotification(n *gnmipb.Notification) *gnmipb.Notificati
 	for _, d := range n.GetDelete() {
 		md, kch := t.sens.maskPath(prefix, d)
 		if kch {
-			md = t.sens.dedupe(seen, mprefix, prefix, d, md)
+			md = t.sens.dedupe(st, mprefix, prefix, d, md)
 			changed = true
 		}
 		dels = append(dels, md)
-		if len(d.GetElem()) == 0 {
+		if len(d.GetElem()) == 0 || len(t.convs) == 0 {
 			continue
 		}
-		at := posOf(prefix, d, t.sens)
+		at := posMasked(prefix, d, mprefix, md, t.sens, t.lazyShow())
 		for _, c := range t.convs {
 			if c.As != "" && c.selects(at) && !t.sens.matches(at.path) {
 				last := md.GetElem()[len(md.GetElem())-1].GetName()
@@ -1295,8 +1644,48 @@ func (t *cTarget) convertNotification(n *gnmipb.Notification) *gnmipb.Notificati
 	if !changed {
 		return n
 	}
-	q := proto.Clone(n).(*gnmipb.Notification)
+	q := shallowNotif(n)
 	q.Prefix, q.Update, q.Delete = mprefix, ups, dels
+	return q
+}
+
+// notifUsesElement: a path in n uses the deprecated element field.
+func notifUsesElement(n *gnmipb.Notification) bool {
+	if usesElement(n.GetPrefix()) || usesElement(n.GetDelete()...) {
+		return true
+	}
+	for _, u := range n.GetUpdate() {
+		if usesElement(u.GetPath()) {
+			return true
+		}
+	}
+	return false
+}
+
+// maskAll masks every value of n: its paths use the deprecated element
+// field, or it has fields this proxy doesn't know, so masking can't tell
+// what is sensitive and fails closed. The copy is new: no unknown fields,
+// sensitive list keys masked, element paths dropped.
+func (t *cTarget) maskAll(n *gnmipb.Notification) *gnmipb.Notification {
+	slog.Warn("Masked a whole notification: its paths use the deprecated element field, or it has fields this proxy doesn't know", "target", t.Name)
+	clean := func(p *gnmipb.Path) *gnmipb.Path {
+		if p == nil {
+			return nil
+		}
+		return &gnmipb.Path{Origin: p.GetOrigin(), Elem: p.GetElem(), Target: p.GetTarget()}
+	}
+	prefix := clean(n.GetPrefix())
+	mprefix, _ := t.sens.maskPath(nil, prefix)
+	q := &gnmipb.Notification{Timestamp: n.GetTimestamp(), Prefix: mprefix, Atomic: n.GetAtomic()}
+	for _, u := range n.GetUpdate() {
+		mp, _ := t.sens.maskPath(prefix, clean(u.GetPath()))
+		q.Update = append(q.Update, &gnmipb.Update{Path: mp, Val: t.sens.maskTyped(), Duplicates: u.GetDuplicates()})
+		t.countMasked()
+	}
+	for _, d := range n.GetDelete() {
+		md, _ := t.sens.maskPath(prefix, clean(d))
+		q.Delete = append(q.Delete, md)
+	}
 	return q
 }
 
@@ -1310,8 +1699,7 @@ func (t *cTarget) reverseUpdate(prefix *gnmipb.Path, u *gnmipb.Update) *gnmipb.U
 	if !changed {
 		return u
 	}
-	q := proto.Clone(u).(*gnmipb.Update)
-	q.Val = val
+	q := &gnmipb.Update{Path: u.GetPath(), Val: val, Duplicates: u.GetDuplicates()}
 	if name != at.name && len(q.GetPath().GetElem()) > 0 {
 		last := q.GetPath().GetElem()[len(q.GetPath().GetElem())-1].GetName()
 		q.Path = renameLast(q.GetPath(), prefixOf(last)+name)
@@ -1370,7 +1758,7 @@ func keepLeaf(n *gnmipb.Notification, name string) *gnmipb.Notification {
 	if len(keep) == 0 {
 		return n
 	}
-	q := proto.Clone(n).(*gnmipb.Notification)
+	q := shallowNotif(n)
 	q.Update = keep
 	return q
 }
@@ -1386,7 +1774,18 @@ func dropLeaves(n *gnmipb.Notification, hide map[string]bool) *gnmipb.Notificati
 	if len(keep) == len(n.GetUpdate()) {
 		return n
 	}
-	q := proto.Clone(n).(*gnmipb.Notification)
+	q := shallowNotif(n)
 	q.Update = keep
+	return q
+}
+
+// shallowNotif copies a notification's fields, not what they point to:
+// callers replace whole fields, so the deep copy of proto.Clone isn't needed.
+func shallowNotif(n *gnmipb.Notification) *gnmipb.Notification {
+	q := &gnmipb.Notification{Timestamp: n.GetTimestamp(), Prefix: n.GetPrefix(), Update: n.GetUpdate(), Delete: n.GetDelete(), Atomic: n.GetAtomic()}
+	// fields this version doesn't know stay, so masking can still see them
+	if u := n.ProtoReflect().GetUnknown(); len(u) > 0 {
+		q.ProtoReflect().SetUnknown(u)
+	}
 	return q
 }
