@@ -219,3 +219,19 @@ func TestPathIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestSkipVerifyWarning(t *testing.T) {
+	c, err := compileText(t, `
+targets:
+  - {name: local, listen: ":1", upstream: "127.0.0.1:57400"}
+  - {name: local6, listen: ":2", upstream: "[::1]:57400"}
+  - {name: remote, listen: ":3", upstream: "192.0.2.1:57400"}
+  - {name: plain, listen: ":4", upstream: "192.0.2.2:57400", upstreamTLS: insecure}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := skipVerify(c); !reflect.DeepEqual(got, []string{"remote"}) {
+		t.Errorf("skipVerify = %v, want [remote]", got)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -131,7 +132,7 @@ func runCheck(path, against string) int {
 }
 
 // skipVerify lists the targets that use TLS to the device without checking
-// its certificate.
+// its certificate, except devices on this host.
 func skipVerify(c *compiled) []string {
 	var out []string
 	for _, name := range sortedKeys(c.targets) {
@@ -140,9 +141,26 @@ func skipVerify(c *compiled) []string {
 		if t.Target.Dial != nil && t.Target.Dial.TLS != "" {
 			mode = t.Target.Dial.TLS
 		}
-		if mode == "" || mode == "skip-verify" {
+		if (mode == "" || mode == "skip-verify") && !onHost(t) {
 			out = append(out, name)
 		}
 	}
 	return out
+}
+
+// onHost reports whether a target's device is on this host (a loopback
+// upstream, no jump): no one can sit in the middle there.
+func onHost(t *cTarget) bool {
+	if t.Target.Dial != nil && t.Target.Dial.Via != "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(t.Upstream)
+	if err != nil {
+		host = t.Upstream
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

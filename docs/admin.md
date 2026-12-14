@@ -16,10 +16,7 @@ admin:
 | `tls` | `cert`, `key`: serve HTTPS (the certificate files reload with the config) |
 
 Changing the `admin` section in the file restarts the endpoint; an address
-that is busy is tried again every 10 s. The settings of the old config API
-(`socket`, `tokenFile`, `clientCA`, `clientScopes`, `metricsAuth`,
-`allowedUpstreams`, `allowedListen`, `history`) are accepted, ignored and
-logged as a warning.
+that is busy is tried again every 10 s.
 
 `/metrics` names targets, upstream addresses and jumps: keep `listen` on
 localhost or a monitoring network.

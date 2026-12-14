@@ -284,8 +284,7 @@ func TestListenChecks(t *testing.T) {
 	}
 }
 
-// The admin endpoint serves health and metrics only; the old config API
-// routes are gone.
+// The admin endpoint serves health and metrics only.
 func TestAdmin(t *testing.T) {
 	up := startDevice(t, &fakeDevice{})
 	file := filepath.Join(t.TempDir(), "proxy.yaml")
@@ -329,17 +328,17 @@ func TestAdmin(t *testing.T) {
 func TestAdminConfig(t *testing.T) {
 	head := "targets: [{name: a, listen: x, upstream: y}]\n"
 	for name, cfg := range map[string]string{
-		"tls without listen":  "admin: {tls: {cert: c, key: k}}",
-		"tls.certs for admin": "admin: {listen: \"127.0.0.1:1\", tls: {certs: [{hosts: [a], cert: c, key: k}]}}",
+		"tls without listen":   "admin: {tls: {cert: c, key: k}}",
+		"tls.certs for admin":  "admin: {listen: \"127.0.0.1:1\", tls: {certs: [{hosts: [a], cert: c, key: k}]}}",
+		"old config API field": "admin: {listen: \"127.0.0.1:1\", tokenFile: tokens}",
 	} {
 		if _, err := compileText(t, head+cfg); err == nil {
 			t.Errorf("%s: compiled, want an error", name)
 		}
 	}
-	// settings of the old config API are accepted and ignored
-	c, err := compileText(t, head+"admin: {listen: \"127.0.0.1:1\", socket: /tmp/x.sock, tokenFile: /nonexistent, clientCA: ca.pem, clientScopes: {ops: [read]}, metricsAuth: true, allowedUpstreams: [192.0.2.0/24], allowedListen: \"57600\", history: 5}")
+	c, err := compileText(t, head+"admin: {listen: \"127.0.0.1:1\"}")
 	if err != nil || c.admin == nil || c.admin.Listen != "127.0.0.1:1" {
-		t.Errorf("old admin settings: %v", err)
+		t.Errorf("admin: %v", err)
 	}
 }
 

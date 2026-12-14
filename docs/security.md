@@ -10,9 +10,11 @@
   (`upstreamTLS: skip-verify`, the default) or plaintext (`insecure`). Lab
   devices usually have self-signed certificates. With `verify` (`dial.tls`) it
   checks the certificate against a CA and can present a client certificate:
-  use that towards another gnmi-proxy or anything outside a lab. At start the
-  proxy warns about targets that don't check the certificate: the client logins
-  it passes on could be read by a man in the middle.
+  use that towards another gnmi-proxy or anything outside a lab. At start (and
+  on reloads that change it) the proxy warns about targets that don't check the
+  certificate: the client logins it passes on could be read by a man in the
+  middle. Devices on the proxy's own host (a loopback upstream, no jump) are
+  left out of the warning.
 - Request metadata, including the gNMI `username` and `password`, is passed to
   the device as the client sent it, except gRPC's own headers (`:` pseudo
   headers, `grpc-*`, `content-type`, `user-agent`); the proxy adds
